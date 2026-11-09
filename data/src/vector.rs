@@ -16,14 +16,18 @@ pub const EMBEDDING_DIM: usize = 384;
 /// A chunk to embed: one block of one document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorChunk {
+    /// Document the block belongs to.
     pub doc_path: DocPath,
+    /// Block whose text is embedded.
     pub block_id: BlockId,
+    /// Text handed to the embedder.
     pub text: String,
 }
 
 /// One nearest-neighbour hit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VectorHit {
+    /// The matching block.
     pub handle: NodeHandle,
     /// Cosine distance; lower is closer.
     pub distance: f32,

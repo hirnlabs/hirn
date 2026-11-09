@@ -43,7 +43,9 @@ pub struct LintFinding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LintSeverity {
+    /// The document breaks a rule.
     Error,
+    /// The document is allowed, but suspicious.
     Warn,
 }
 

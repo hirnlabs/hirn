@@ -13,7 +13,9 @@ use crate::types::Block;
 /// One contiguous edit: replace `bytes` of the old source with `replacement`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
+    /// Byte range in the old source this edit replaces.
     pub bytes: Range<usize>,
+    /// Text written in place of `bytes`.
     pub replacement: String,
 }
 

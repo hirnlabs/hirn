@@ -24,10 +24,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// One request envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
+    /// Protocol version; must be `"2.0"`.
     pub jsonrpc: String,
+    /// Request id echoed in the response; `None` for a notification.
     #[serde(default)]
     pub id: Option<Value>,
+    /// Method name, e.g. `data.doc.load`.
     pub method: String,
+    /// Method parameters; `Value::Null` when omitted.
     #[serde(default)]
     pub params: Value,
 }
@@ -35,10 +39,14 @@ pub struct Request {
 /// One response envelope: exactly one of `result` or `error` is set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
+    /// Protocol version, always `"2.0"`.
     pub jsonrpc: String,
+    /// Id copied from the request.
     pub id: Option<Value>,
+    /// The method result, when the call succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
+    /// The error object, when the call failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
 }
@@ -46,24 +54,33 @@ pub struct Response {
 /// A JSON-RPC error object.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcError {
+    /// JSON-RPC error code, see [`codes`].
     pub code: i64,
+    /// Human-readable message.
     pub message: String,
+    /// Optional structured detail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
 
 /// The error codes this surface uses.
 pub mod codes {
+    /// The request was not valid JSON.
     pub const PARSE_ERROR: i64 = -32700;
+    /// Valid JSON, but not a valid request envelope.
     pub const INVALID_REQUEST: i64 = -32600;
+    /// Unknown method or mutation name.
     pub const METHOD_NOT_FOUND: i64 = -32601;
+    /// Unknown document, bad handle, or bad parameter.
     pub const INVALID_PARAMS: i64 = -32602;
+    /// Any other backend failure.
     pub const INTERNAL_ERROR: i64 = -32603;
 }
 
 /// A document changed, for re-emission to subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeNotification {
+    /// Document the mutation touched.
     pub doc_path: DocPath,
     /// Handles touched by the mutation.
     pub handles: Vec<NodeHandle>,

@@ -22,8 +22,11 @@ use crate::types::{DocPath, NodeHandle, ProjectLayout, TypeName};
 /// A document as the API hands it out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedDocument {
+    /// Project-relative path of the document.
     pub path: DocPath,
+    /// Type folder the document belongs to, when it has one.
     pub type_name: Option<TypeName>,
+    /// Frontmatter and body blocks as of this load.
     pub snapshot: DocumentSnapshot,
 }
 

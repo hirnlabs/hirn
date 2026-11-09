@@ -72,9 +72,11 @@ pub struct RawProperty {
 /// A loaded type folder.
 #[derive(Debug, Clone)]
 pub struct TypeFolder {
+    /// Type name, derived from the folder's directory name.
     pub name: TypeName,
     /// Directory, relative to the project root, forward-slashed.
     pub dir: String,
+    /// Parsed `schema.toml`.
     pub schema: RawTypeSchema,
 }
 

@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+/// The crate's result type: every fallible operation returns [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Everything the data backend can fail with.
@@ -9,7 +10,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// The project directory or one of its files could not be read or written.
     Io {
+        /// Path the failing operation touched.
         path: String,
+        /// Underlying I/O failure.
         source: std::io::Error,
     },
     /// Markdown parsing or frontmatter handling failed.

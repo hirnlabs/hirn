@@ -130,6 +130,7 @@ impl BlockId {
         Self(nanoid::nanoid!(10))
     }
 
+    /// The id as written in Loro and in `<!-- ^id -->` anchors.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -159,10 +160,12 @@ impl From<String> for BlockId {
 pub struct TypeName(String);
 
 impl TypeName {
+    /// Wrap a type folder's directory name.
     pub fn new(name: impl Into<String>) -> Self {
         Self(name.into())
     }
 
+    /// The name as written, without the `type_` prefix.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -183,14 +186,23 @@ impl fmt::Display for TypeName {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockKind {
+    /// A plain paragraph.
     Paragraph,
+    /// A heading; its level is in [`Block::heading_level`].
     Heading,
+    /// A task-list item; its state is in [`Block::task_checked`].
     Task,
+    /// A fenced or indented code block.
     Code,
+    /// A block quote.
     Quote,
+    /// A list item that is not a task.
     ListItem,
+    /// A `---` thematic break.
     ThematicBreak,
+    /// A GFM table.
     Table,
+    /// Any other block the parser reports, kept verbatim.
     Other(String),
 }
 
@@ -229,8 +241,11 @@ impl BlockKind {
 /// A block of a document as it flows through the tiers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Block {
+    /// Stable identity, preserved across moves and rewrites.
     pub id: BlockId,
+    /// Markdown block type.
     pub kind: BlockKind,
+    /// The block's source text, without its anchor comment.
     pub text: String,
     /// Block-level metadata: heading level, task state, list depth, code fence
     /// info string. Keys are free-form; known keys are listed in
@@ -280,11 +295,17 @@ impl Block {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PropertyValue {
+    /// An explicit null / empty value.
     Null,
+    /// `true` or `false`.
     Bool(bool),
+    /// Any YAML number, stored as `f64`.
     Number(f64),
+    /// A scalar string.
     String(String),
+    /// A YAML sequence.
     List(Vec<PropertyValue>),
+    /// A YAML mapping, kept as JSON so nested values stay untyped.
     Map(serde_json::Map<String, serde_json::Value>),
 }
 
@@ -334,11 +355,17 @@ impl PropertyValue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PropertyType {
+    /// `null`; stored as SQL `NULL`.
     Null,
+    /// Boolean; stored as SQL `INTEGER`.
     Boolean,
+    /// Number; stored as SQL `REAL`.
     Number,
+    /// String; stored as SQL `TEXT`.
     String,
+    /// Sequence; stored as JSON in SQL `TEXT`.
     List,
+    /// Mapping; stored as JSON in SQL `TEXT`.
     Map,
 }
 
@@ -359,9 +386,12 @@ impl PropertyType {
 /// property across tiers and queries (HIR-77 resolution).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeHandle {
+    /// Document the handle points into.
     pub doc_path: DocPath,
+    /// Set for a block handle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_id: Option<BlockId>,
+    /// Set for a frontmatter property handle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub property_key: Option<String>,
 }
@@ -401,10 +431,12 @@ impl NodeHandle {
 pub struct SubscriptionId(String);
 
 impl SubscriptionId {
+    /// Wrap an id returned by `data.subscribe`.
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
 
+    /// The id as written in the RPC payload.
     pub fn as_str(&self) -> &str {
         &self.0
     }

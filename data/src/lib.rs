@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 //! `hirn-data` — the Hirn data backend.
 //!
 //! Three tiers behind one API:
@@ -17,6 +19,28 @@
 //! three tiers. Tier 1 owns the shared schema-folder and link types; Tier 3
 //! consumes them, because a type folder is both a Markdown convention and a SQL
 //! view, and a wikilink is both a body construct and a graph edge.
+//!
+//! # Example
+//!
+//! Open a project, load a document, then mutate and flush it:
+//!
+//! ```no_run
+//! use hirn_data::{BlockKind, DataBackend, DocPath};
+//!
+//! # fn main() -> hirn_data::Result<()> {
+//! let mut backend = DataBackend::open("my-vault")?;
+//! let doc = DocPath::new("notes/hello.md");
+//! backend.load(&doc)?;
+//!
+//! let document = backend.document(&doc).expect("loaded above");
+//! document.append_block(BlockKind::Paragraph, "A new paragraph")?;
+//! backend.flush(&doc)?; // rewrites the file and every derived index
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Operations that only read (`query`, `lint`, `snapshot_readonly`) never
+//! write; every mutation goes through the CRDT and one flush.
 
 pub mod backend;
 pub mod error;

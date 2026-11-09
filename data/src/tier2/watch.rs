@@ -31,8 +31,11 @@ pub struct FileEvent {
 /// The kind of change, reduced to what Tier 2 acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileEventKind {
+    /// A new Markdown file appeared.
     Created,
+    /// An existing file changed.
     Modified,
+    /// A file was deleted or moved away.
     Removed,
 }
 

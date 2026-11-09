@@ -122,7 +122,9 @@ impl IndexDb {
 /// One FTS5 hit.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FullTextHit {
+    /// Handle of the matching block.
     pub handle: NodeHandle,
+    /// The block's text, as indexed.
     pub text: String,
     /// BM25 score; more negative is a better match in SQLite's `bm25()`.
     pub score: f64,

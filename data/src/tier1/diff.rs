@@ -9,13 +9,31 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockOp {
     /// Insert `text` at `index`.
-    Insert { index: usize, text: String },
+    Insert {
+        /// Position in the new block list.
+        index: usize,
+        /// Rendered block text.
+        text: String,
+    },
     /// Delete the block at `index`.
-    Delete { index: usize },
+    Delete {
+        /// Position in the old block list.
+        index: usize,
+    },
     /// Replace the text of the block at `index`.
-    Update { index: usize, text: String },
+    Update {
+        /// Position in the new block list.
+        index: usize,
+        /// Replacement block text.
+        text: String,
+    },
     /// Move the block at `from` to `to`.
-    Move { from: usize, to: usize },
+    Move {
+        /// Position in the old block list.
+        from: usize,
+        /// Position in the new block list.
+        to: usize,
+    },
 }
 
 /// Myers' O((N+M)D) shortest edit script over two block lists.
