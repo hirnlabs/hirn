@@ -1,0 +1,20 @@
+{
+  "healthy": true,
+  "freshness": {
+    "fresh": true,
+    "new_files": [],
+    "changed_files": [],
+    "missing_files": [],
+    "orphaned_documents": [],
+    "schema_changed": false
+  },
+  "vectors": 0,
+  "embeddable_blocks": 8,
+  "orphaned_loro": [],
+  "orphaned_deltas": [],
+  "stale_temp_files": [],
+  "issues": [],
+  "warnings": [
+    "vector index is empty; run `rebuild` to embed 8 block(s)"
+  ]
+}

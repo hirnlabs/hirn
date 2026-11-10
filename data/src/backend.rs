@@ -52,18 +52,18 @@ impl LoadedDocument {
 /// that are open, the filesystem watcher that turns external edits into CRDT
 /// operations, and the debounced write-back that turns CRDT edits into files.
 pub struct DataBackend {
-    root: PathBuf,
-    projection: HyaloProjection,
-    store: LoroStore,
-    index: IndexDb,
-    graph: GraphIndex,
-    types: HashMap<String, TypeName>,
-    open: HashMap<DocPath, LoroDocument>,
-    watcher: Option<Watcher>,
-    echo: EchoGuard,
+    pub(crate) root: PathBuf,
+    pub(crate) projection: HyaloProjection,
+    pub(crate) store: LoroStore,
+    pub(crate) index: IndexDb,
+    pub(crate) graph: Option<GraphIndex>,
+    pub(crate) types: HashMap<String, TypeName>,
+    pub(crate) open: HashMap<DocPath, LoroDocument>,
+    pub(crate) watcher: Option<Watcher>,
+    pub(crate) echo: EchoGuard,
     /// The file text last read or written, per open document: the base of the
     /// three-way merge and of the streaming write.
-    projected: HashMap<DocPath, String>,
+    pub(crate) projected: HashMap<DocPath, String>,
 }
 
 impl DataBackend {
@@ -77,8 +77,17 @@ impl DataBackend {
         let mut index = IndexDb::open(&root)?;
         let folders = crate::tier3::schema::discover(&root)?;
         index.regenerate_views(&folders)?;
-        let graph = GraphIndex::open(&root)?;
-        graph.ensure_indexes()?;
+        let graph = match GraphIndex::try_open(&root) {
+            Ok(graph) => {
+                graph.ensure_indexes()?;
+                Some(graph)
+            }
+            // Another process may hold Grafeo's exclusive file lock. CRDT and
+            // SQLite writes can proceed; graph work retries lazily on the next
+            // derivation and can be rebuilt later.
+            Err(error) if is_graph_lock(&error) => None,
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             store: LoroStore::new(&root),
             projection: HyaloProjection::with_schema(schema),
@@ -112,8 +121,32 @@ impl DataBackend {
     }
 
     /// The derived graph.
-    pub fn graph(&self) -> &GraphIndex {
-        &self.graph
+    pub fn graph(&self) -> Option<&GraphIndex> {
+        self.graph.as_ref()
+    }
+
+    /// Open the graph if this backend started while another process held its
+    /// lock.
+    fn ensure_graph(&mut self) -> Result<&mut GraphIndex> {
+        if self.graph.is_none() {
+            let graph = GraphIndex::try_open(&self.root)?;
+            graph.ensure_indexes()?;
+            self.graph = Some(graph);
+        }
+        Ok(self.graph.as_mut().expect("graph was just opened"))
+    }
+
+    /// Open the graph opportunistically. Derivation is allowed to proceed
+    /// without it when another process holds Grafeo's lock; the next rebuild
+    /// will bring the graph up to date.
+    fn graph_mut_optional(&mut self) -> Option<&mut GraphIndex> {
+        if self.graph.is_none()
+            && let Ok(graph) = GraphIndex::try_open(&self.root)
+        {
+            let _ = graph.ensure_indexes();
+            self.graph = Some(graph);
+        }
+        self.graph.as_mut()
     }
 
     /// The type name for a document, from its folder's `schema.toml`.
@@ -138,11 +171,20 @@ impl DataBackend {
         &mut self,
         on_change: impl Fn(FileEvent) + Send + Sync + 'static,
     ) -> Result<()> {
+        self.start_watching_with_debounce(DEBOUNCE, on_change)
+    }
+
+    /// Start watching with an explicit debounce interval.
+    pub fn start_watching_with_debounce(
+        &mut self,
+        debounce: Duration,
+        on_change: impl Fn(FileEvent) + Send + Sync + 'static,
+    ) -> Result<()> {
         let root = self.root.clone();
         let echo = self.echo.clone();
         let callback = std::sync::Arc::new(on_change);
         let event_root = root.clone();
-        let watcher = Watcher::start(&root, move |event: FileEvent| {
+        let watcher = Watcher::start_with_debounce(&root, debounce, move |event: FileEvent| {
             let path = event.path.to_fs_path(&event_root);
             if event.kind != FileEventKind::Removed
                 && let Ok(contents) = std::fs::read_to_string(&path)
@@ -243,35 +285,88 @@ impl DataBackend {
     /// untouched, and the graph is only re-extracted when the property could
     /// carry a link. This is the hot path for `data.mutate { op: "set" }`.
     pub fn flush_frontmatter(&mut self, doc: &DocPath) -> Result<()> {
-        let snapshot = self.snapshot_of(doc)?;
-        self.write_file(doc, &snapshot)?;
-        let type_name = self.resolve_type(doc, &snapshot);
-        self.index
-            .update_frontmatter(doc, type_name.as_ref(), &snapshot.frontmatter)?;
-        // Re-extract even when the new frontmatter has no links: that is how
-        // removed links, a cleared title, or a changed type reach the graph.
-        let links = crate::tier1::links::document_links(&snapshot);
-        let title = snapshot.string_property("title");
-        self.graph.reindex_document(
-            doc,
-            type_name.as_ref(),
-            title.as_deref(),
-            &snapshot.blocks,
-            &links,
-        )?;
-        Ok(())
+        // Two processes can save deltas while this one is deriving. Re-check
+        // after the index write and re-apply the merged state instead of
+        // letting the last writer drop the other process's properties.
+        for _ in 0..4 {
+            let snapshot = self.snapshot_of(doc)?;
+            self.write_file(doc, &snapshot)?;
+            if self.merge_remote(doc)? {
+                continue;
+            }
+            let snapshot = self.snapshot_of(doc)?;
+            let type_name = self.resolve_type(doc, &snapshot);
+            self.index
+                .update_frontmatter(doc, type_name.as_ref(), &snapshot.frontmatter)?;
+            // Re-extract even when the new frontmatter has no links: that is how
+            // removed links, a cleared title, or a changed type reach the graph.
+            let links = crate::tier1::links::document_links(&snapshot);
+            let title = snapshot.string_property("title");
+            if let Some(graph) = self.graph_mut_optional() {
+                graph.reindex_document(
+                    doc,
+                    type_name.as_ref(),
+                    title.as_deref(),
+                    &snapshot.blocks,
+                    &links,
+                )?;
+            }
+            let path = doc.to_fs_path(&self.root);
+            if path.exists() {
+                self.index.record_file(doc, &path)?;
+            }
+            if self.merge_remote(doc)? {
+                continue;
+            }
+            return Ok(());
+        }
+        Err(Error::Loro(
+            "concurrent writes kept changing the document; retry".into(),
+        ))
     }
 
     /// Write the file, the Loro state and the derived indices for one document.
-    fn persist(&mut self, doc: &DocPath) -> Result<()> {
-        let snapshot = self.snapshot_of(doc)?;
-        self.write_file(doc, &snapshot)?;
-        let type_name = self.resolve_type(doc, &snapshot);
-        self.derive(doc, type_name.as_ref(), &snapshot)
+    pub(crate) fn persist(&mut self, doc: &DocPath) -> Result<()> {
+        for _ in 0..4 {
+            let snapshot = self.snapshot_of(doc)?;
+            self.write_file(doc, &snapshot)?;
+            // Another process may have appended a delta while this one was
+            // mutating. Fold it in before deriving so the index reflects the
+            // merged CRDT state, not just this process's view.
+            if self.merge_remote(doc)? {
+                continue;
+            }
+            let snapshot = self.snapshot_of(doc)?;
+            let type_name = self.resolve_type(doc, &snapshot);
+            self.derive(doc, type_name.as_ref(), &snapshot)?;
+            if self.merge_remote(doc)? {
+                continue;
+            }
+            return Ok(());
+        }
+        Err(Error::Loro(
+            "concurrent writes kept changing the document; retry".into(),
+        ))
+    }
+
+    /// Reload snapshot + deltas and replace the open document when another
+    /// process wrote in the meantime. Deltas this process appended are already
+    /// on disk, so this only adds remote operations.
+    fn merge_remote(&mut self, doc: &DocPath) -> Result<bool> {
+        let merged = self.store.load(doc)?;
+        let current = self
+            .open
+            .get(doc)
+            .ok_or_else(|| Error::NotFound(doc.to_string()))?;
+        if current.version_vector() == merged.version_vector() {
+            return Ok(false);
+        }
+        self.open.insert(doc.clone(), merged);
+        Ok(true)
     }
 
     /// Render and write one document's Markdown, then save its Loro state.
-    fn write_file(&mut self, doc: &DocPath, snapshot: &DocumentSnapshot) -> Result<()> {
+    pub(crate) fn write_file(&mut self, doc: &DocPath, snapshot: &DocumentSnapshot) -> Result<()> {
         let previous_source = self.projected.get(doc).cloned();
         let path = doc.to_fs_path(&self.root);
         let contents = crate::tier2::writeback::write_document(
@@ -288,7 +383,8 @@ impl DataBackend {
             .open
             .get(doc)
             .ok_or_else(|| Error::NotFound(doc.to_string()))?;
-        self.store.save(doc, document)
+        self.store.save(doc, document)?;
+        Ok(())
     }
 
     /// Flush and forget an open document.
@@ -297,6 +393,15 @@ impl DataBackend {
             self.flush(doc)?;
             self.open.remove(doc);
             self.projected.remove(doc);
+        }
+        Ok(())
+    }
+
+    /// Flush every open document and close it. Used on shutdown.
+    pub fn flush_all(&mut self) -> Result<()> {
+        let open: Vec<DocPath> = self.open.keys().cloned().collect();
+        for doc in open {
+            self.close(&doc)?;
         }
         Ok(())
     }
@@ -330,7 +435,13 @@ impl DataBackend {
             .open
             .get(doc)
             .ok_or_else(|| Error::NotFound(doc.to_string()))?;
-        self.store.save(doc, document)
+        self.store.save(doc, document)?;
+        if self.merge_remote(doc)? {
+            let snapshot = self.snapshot_of(doc)?;
+            let type_name = self.resolve_type(doc, &snapshot);
+            self.derive(doc, type_name.as_ref(), &snapshot)?;
+        }
+        Ok(())
     }
 
     /// Move a document to a new path, keeping its block ids and updating every
@@ -379,7 +490,10 @@ impl DataBackend {
         self.projected.remove(doc);
         self.store.remove(doc)?;
         self.index.delete_document(doc)?;
-        self.graph.delete_document(doc)
+        if let Some(graph) = self.graph_mut_optional() {
+            graph.delete_document(doc)?;
+        }
+        Ok(())
     }
 
     /// Rebuild every derived index from the Markdown files on disk.
@@ -388,11 +502,22 @@ impl DataBackend {
     /// schema change or a damaged index. Existing rows are cleared first, so a
     /// deleted or moved file cannot leave a stale row behind.
     pub fn rebuild_index(&mut self) -> Result<usize> {
+        let open: Vec<DocPath> = self.open.keys().cloned().collect();
+        for doc in open {
+            self.flush(&doc)?;
+        }
+        self.open.clear();
+        self.projected.clear();
+
         let schema = crate::tier1::schema::load_project_schema(&self.root)?;
         self.projection = HyaloProjection::with_schema(schema);
         let folders = crate::tier3::schema::discover(&self.root)?;
-        self.index.clear()?;
-        self.graph.clear()?;
+        // Text rows are recomputable. Vector rows are keyed by content hash and
+        // stay valid for unchanged chunks, so a rebuild must not wipe them.
+        self.index.clear_derived()?;
+        if let Some(graph) = self.graph_mut_optional() {
+            graph.clear()?;
+        }
         self.index.regenerate_views(&folders)?;
         self.types = folders
             .iter()
@@ -400,23 +525,73 @@ impl DataBackend {
             .collect();
 
         let mut count = 0;
+        let mut live = std::collections::HashSet::new();
         for path in markdown_files(&self.root)? {
             let relative = path
                 .strip_prefix(&self.root)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
             let doc = DocPath::new(relative);
-            let source = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
-            let snapshot = self.projection.parse(&doc, &source)?;
-            let type_name = self.resolve_type(&doc, &snapshot);
-            self.derive(&doc, type_name.as_ref(), &snapshot)?;
+            live.insert(doc.as_str().to_string());
+            // `load` preserves existing CRDT state and folds in a file edited
+            // while the document was closed. It also records the file
+            // fingerprint for the freshness check.
+            self.load(&doc)?;
+            self.open.remove(&doc);
+            self.projected.remove(&doc);
             count += 1;
         }
+
+        // Embeddings for documents that no longer exist would otherwise keep
+        // surfacing in vector search forever.
+        for stale in self.index.vector_doc_paths()? {
+            if !live.contains(&stale) {
+                self.index.delete_document(&DocPath::new(stale))?;
+            }
+        }
+        let schema_hash = crate::api::schema_fingerprint(&self.root)?;
+        self.index.set_meta("schema_hash", &schema_hash)?;
         Ok(count)
+    }
+
+    /// Fold pending CRDT deltas for every Markdown document into snapshots.
+    ///
+    /// `watch` calls this periodically so a long-running process does not leave
+    /// an ever-growing delta journal. It does not open or derive documents.
+    pub fn compact_storage(&self) -> Result<usize> {
+        let mut compacted = 0;
+        for path in markdown_files(&self.root)? {
+            let relative = path
+                .strip_prefix(&self.root)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            let doc = DocPath::new(relative);
+            if self.store.needs_compaction(&doc)? && self.store.compact(&doc)? {
+                compacted += 1;
+            }
+        }
+        Ok(compacted)
     }
 
     /// Run a read-only SQL query against Tier 3.
     pub fn query_sql(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
         self.index.query_sql(sql)
+    }
+
+    /// Run a read-only SQL query with JSON bind parameters.
+    pub fn query_sql_params(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+    ) -> Result<Vec<serde_json::Value>> {
+        self.index.query_sql_params(sql, params)
+    }
+
+    /// Run a read-only SQL query with named bind parameters.
+    pub fn query_sql_named(
+        &self,
+        sql: &str,
+        params: &[(String, serde_json::Value)],
+    ) -> Result<Vec<serde_json::Value>> {
+        self.index.query_sql_named(sql, params)
     }
 
     /// Lint a document on disk and return its findings.
@@ -429,7 +604,14 @@ impl DataBackend {
 
     /// Run an openCypher query against the graph.
     pub fn query_graph(&self, cypher: &str) -> Result<Vec<serde_json::Value>> {
-        self.graph.query(cypher)
+        self.graph
+            .as_ref()
+            .ok_or_else(|| {
+                Error::GraphLocked(
+                    "another process holds the graph lock; retry after it exits".into(),
+                )
+            })?
+            .query(cypher)
     }
 
     /// BM25 full-text search.
@@ -444,19 +626,15 @@ impl DataBackend {
     /// Run a query against Tier 3: `sql` when it starts with `SELECT`/`WITH`,
     /// `graph` when it starts with `MATCH`.
     pub fn query(&self, request: &str) -> Result<Vec<serde_json::Value>> {
-        if request
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("match")
-        {
+        if infer_graph_query(request) {
             return self.query_graph(request);
         }
         self.query_sql(request)
     }
 
     /// Mutable access to the graph, for per-document re-extraction.
-    pub fn graph_mut(&mut self) -> &mut GraphIndex {
-        &mut self.graph
+    pub fn graph_mut(&mut self) -> Result<&mut GraphIndex> {
+        self.ensure_graph()
     }
 
     /// Mutable access to the SQLite index (vector tier writes).
@@ -533,7 +711,11 @@ impl DataBackend {
         })
     }
 
-    fn resolve_type(&self, doc: &DocPath, snapshot: &DocumentSnapshot) -> Option<TypeName> {
+    pub(crate) fn resolve_type(
+        &self,
+        doc: &DocPath,
+        snapshot: &DocumentSnapshot,
+    ) -> Option<TypeName> {
         snapshot
             .string_property("type")
             .map(TypeName::new)
@@ -541,12 +723,24 @@ impl DataBackend {
     }
 
     /// Move a document and keep every tier consistent.
-    fn move_document(
+    pub(crate) fn move_document(
         &mut self,
         doc: &DocPath,
         to: &DocPath,
         new_type: Option<TypeName>,
     ) -> Result<()> {
+        let from_path = doc.to_fs_path(&self.root);
+        let to_path = to.to_fs_path(&self.root);
+        if to_path.exists() {
+            return Err(Error::Invalid(format!(
+                "destination already exists: {}",
+                to.as_str()
+            )));
+        }
+        if !from_path.exists() {
+            return Err(Error::NotFound(doc.to_string()));
+        }
+
         if let Some(new_type) = &new_type {
             self.load(doc)?;
             let document = self
@@ -564,26 +758,18 @@ impl DataBackend {
             self.projected.remove(doc);
         }
 
-        let from_path = doc.to_fs_path(&self.root);
-        let to_path = to.to_fs_path(&self.root);
         if let Some(parent) = to_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
-        let from_loro = self.store.path_for(doc);
-        let to_loro = self.store.path_for(to);
-        if let Some(parent) = to_loro.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
-        if from_path.exists() {
-            std::fs::rename(&from_path, &to_path).map_err(|e| Error::io(&from_path, e))?;
-        }
-        if from_loro.exists() {
-            std::fs::rename(&from_loro, &to_loro).map_err(|e| Error::io(&from_loro, e))?;
-        }
-        self.store.remove(doc)?;
+        std::fs::rename(&from_path, &to_path).map_err(|e| Error::io(&from_path, e))?;
+        self.store.move_document(doc, to)?;
         self.index.delete_document(doc)?;
-        self.graph.delete_document(doc)?;
-        self.rebuild_index()?;
+        if let Some(graph) = self.graph_mut_optional() {
+            graph.delete_document(doc)?;
+        }
+        // Re-derive just the moved document from the moved file and CRDT state.
+        // A vault-wide rebuild here made every mv O(vault) and used to destroy
+        // vector rows.
         self.load(to)?;
         Ok(())
     }
@@ -593,18 +779,47 @@ impl DataBackend {
     /// SQLite holds `documents`, `properties`, `blocks` and `blocks_fts` in a
     /// single transaction, so a failure leaves no half-derived state. The graph
     /// is a separate engine and re-extracts per document.
-    fn derive(
+    pub(crate) fn derive(
         &mut self,
         doc: &DocPath,
         type_name: Option<&TypeName>,
         snapshot: &DocumentSnapshot,
     ) -> Result<()> {
-        self.index.derive_document(doc, type_name, snapshot)?;
+        let path = doc.to_fs_path(&self.root);
+        if path.exists() {
+            self.index
+                .derive_document_with_file(doc, type_name, snapshot, &path)?;
+        } else {
+            self.index.derive_document(doc, type_name, snapshot)?;
+        }
         let links = crate::tier1::links::document_links(snapshot);
         let title = snapshot.string_property("title");
-        self.graph
-            .reindex_document(doc, type_name, title.as_deref(), &snapshot.blocks, &links)
+        if let Some(graph) = self.graph_mut_optional() {
+            graph.reindex_document(doc, type_name, title.as_deref(), &snapshot.blocks, &links)?;
+        }
+        Ok(())
     }
+}
+
+/// Whether an error is Grafeo's exclusive-open lock rather than corruption.
+pub(crate) fn is_graph_lock(error: &Error) -> bool {
+    matches!(error, Error::GraphLocked(_))
+}
+
+/// Whether a query should go to the graph engine rather than SQLite.
+///
+/// Explicit `SELECT`/`WITH` always means SQL. Otherwise a query that starts
+/// with a read-style Cypher clause is treated as graph.
+pub fn infer_graph_query(request: &str) -> bool {
+    let trimmed = request.trim_start().to_ascii_lowercase();
+    let first = trimmed
+        .split(|character: char| !character.is_ascii_alphabetic())
+        .find(|token| !token.is_empty())
+        .unwrap_or("");
+    if first == "select" || first == "with" {
+        return false;
+    }
+    matches!(first, "match" | "optional" | "call" | "return" | "unwind")
 }
 
 /// Whether two snapshots carry the same content, ignoring freshly minted ids.
@@ -623,7 +838,7 @@ pub fn projection_for(root: impl AsRef<Path>) -> Result<HyaloProjection> {
 }
 
 /// Every Markdown file under `root`, skipping hidden and generated directories.
-fn markdown_files(root: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn markdown_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {

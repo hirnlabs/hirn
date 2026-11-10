@@ -5,14 +5,16 @@ The persistence layer for Hirn: canonical Markdown files, a Loro CRDT overlay, a
 ## The Storage Hierarchy
 
 - **Tier 1 — Canonical Storage**: the source of truth. Notes, tasks and documents are CommonMark + GFM files with YAML frontmatter, on disk, readable by any editor. Type folders (a directory with a `schema.toml`) declare frontmatter schemas; `hyalo-core` parses and validates them.
-- **Tier 2 — Collaboration Layer (Loro)**: one Loro CRDT document per Markdown file, persisted at `<project>/.hirn/docs/<rel-path>.loro`. Loro is authoritative while a document is open; the `.md` file is authoritative at rest. Loading a document folds in any Markdown edit made while it was closed. Edits flush after 500 ms of inactivity: the backend exposes the interval (`tier2::flush_interval`) and the host runs the timer, so a flush is synchronous and testable. Writes patch only the changed lines in place and fall back to an atomic temp-file replace. External edits are diffed block-by-block against the last projection and ingested as CRDT operations, so concurrent edits merge instead of being lost. The op log compacts into a snapshot at 100 operations, keeping the version vector.
+- **Tier 2 — Collaboration Layer (Loro)**: one Loro CRDT document per Markdown file, persisted at `<project>/.hirn/docs/<rel-path>.loro`. Loro is authoritative while a document is open; the `.md` file is authoritative at rest. Loading a document replays the snapshot plus any `.loro.<n>.delta` files, folding in Markdown edits made while it was closed. Every save appends a uniquely named delta; `watch` periodically folds deltas into a fresh snapshot. Compaction is maintenance, never an implicit side effect of a mutation, so concurrent writers cannot overwrite each other's snapshot. Writes patch only the changed lines in place and fall back to an atomic temp-file replace. External edits are diffed block-by-block against the last projection and ingested as CRDT operations, so concurrent edits merge instead of being lost.
 - **Tier 3 — Queryable Indices**: entirely derived and recomputable. There are no app-authored tables and no migrations; SQL is read-only. Two stores:
-  - `<project>/.hirn/index.db` (SQLite): `documents` and `properties` for frontmatter, generated `type_<name>` views with a partial index on `properties` for every declared property, `blocks_fts` (FTS5, BM25) for full-text, and `vec_blocks` (`sqlite-vec`, 384 dimensions) for semantic search. All three share one connection: `IndexDb` is `Clone`, clones share that connection, and the vector tier takes `SqliteVectorIndex::open(backend.index().clone())` rather than opening a second handle.
+  - `<project>/.hirn/index.db` (SQLite): `documents` and `properties` for frontmatter, generated `type_<name>` views with a partial index on `properties` for every declared property, `blocks_fts` (FTS5, BM25) for full-text, and `vec_blocks` (`sqlite-vec`, 384 dimensions) for semantic search. `document_files` records each file's `mtime_ns`, size and `blake3` hash so stale indices are detected; `index_meta` records the schema hash. All stores share one connection: `IndexDb` is `Clone`, clones share that connection, and the vector tier takes `SqliteVectorIndex::open(backend.index().clone())` rather than opening a second handle.
   - `<project>/.hirn/graph.grafeo` (Grafeo): `:Document` and `:Block` nodes, `:LINKS_TO` edges from `[[wikilinks]]`, typed edges from frontmatter references, and ghost nodes for unresolved link targets.
 
 ## Write Path
 
 There is exactly one: the Markdown/Loro mutation API (`data.doc.*`, `data.mutate`). Everything in Tier 3 is rebuilt from it. `DataBackend::rebuild_index` re-derives the whole index from the Markdown files on disk.
+
+The `hirn-data` CLI is a thin clap adapter over public crate APIs (`hirn_data::api`). It never writes Markdown, Loro or SQLite directly. Desktop, agents and the SDK can call the same functions without spawning the binary.
 
 ## Layout
 
@@ -26,9 +28,54 @@ There is exactly one: the Markdown/Loro mutation API (`data.doc.*`, `data.mutate
 ~/.hirn/models/                  shared embedding model cache
 ```
 
-## API
+## CLI
 
-`DataBackend` is the single handle. `rpc::RpcServer` exposes it as JSON-RPC 2.0 over any transport (Tauri IPC, Flutter channels, WebSockets):
+`hirn-data` is the v1 offline CLI for agents and humans. Global flags are
+`--project PATH`, `--json`, `--log-level error|warn|info|debug`, and
+`--log-format text`.
+
+```sh
+hirn-data init
+hirn-data read notes/01-first.md --lines 1:40
+hirn-data find 'embedded OR storage' --type notes --tag alpha --json
+hirn-data query 'SELECT * FROM type_notes' --json
+hirn-data set --property status=done --where 'priority>=2'
+hirn-data mv notes/01-first.md notes/01-renamed.md
+hirn-data lint --fix
+hirn-data rebuild
+hirn-data doctor
+hirn-data watch
+```
+
+| Command | Behaviour |
+| --- | --- |
+| `init [--dir PATH] [--type NAME]` | Create `.hirn/`, byte-preservingly import all Markdown, discover schemas and build indices. Idempotent. |
+| `read <doc> [--lines A:B] [--limit N]` | Tier 1 only; 1-based inclusive lines, frontmatter included. Works without `.hirn/`. |
+| `cat <doc>` | Raw whole file. Works without `.hirn/`. |
+| `new --type T [--file PATH] [--var k=v] [--title T] [--placeholders]` | Render a type's filename and frontmatter template. Strict about required values. |
+| `find [QUERY] [--property F]... [--tag T]... [--type T] [--glob G] [--filenames-only]` | Hyalo boolean text (`AND`, `OR`, `-term`, phrases, prefixes) plus hyalo property filters (`status=todo`, `priority>=3`, `!archived`). |
+| `query <SQL-or-Cypher> [--sql\|--graph] [--param k=v]... [--csv]` | Read-only. Graph is inferred for `MATCH`/`OPTIONAL`/`CALL`/`RETURN`/`UNWIND` without `SELECT`. Warns above 1000 rows unless `--all`. |
+| `set --property k=v ... [QUERY] [--where F]... [selectors]` | Schema-aware frontmatter update. `--string` forces text; `--apply` confirms multi-file writes; `--continue-on-error` keeps going. |
+| `mv <from> <to>` | Move one file and rewrite inbound wikilinks, Markdown links and frontmatter link properties. |
+| `lint [paths...] [--type T] [--rule R] [--fix]` | Schema, mdbook-lint and HYALO rules. Findings exit 1; fixes go through the CRDT. |
+| `summary` | Counts, types, properties, tags, tasks, links, orphans, dead-ends, status distribution, recent files and freshness. |
+| `rebuild [--no-vectors]` | Re-derive all indices from Markdown. Existing embeddings are kept by `blake3` chunk hash. |
+| `doctor` | Freshness, orphaned `.loro`/deltas, stale temp files, vector coverage and schema errors. Exit 1 when unhealthy. |
+| `watch [--once] [--rebuild\|--no-rebuild] [--debounce MS] [--flush-interval MS] [--maintenance-interval SECS]` | Maintenance only: ingest external edits, flush, compact deltas, checkpoint WAL and embed pending chunks. |
+
+`find`, `query` and `summary` refuse a missing or stale index and print the
+`rebuild` hint. `read` and `cat` do not need an index.
+
+Mutations that affect one file apply immediately. Multi-file `set`, `mv` and
+`lint --fix` print a preview and require a TTY confirmation or `--apply`; a
+non-interactive run without it exits 1. Exit codes are `0` success, `1` user
+error / findings / unapplied preview, and `2` internal or consistency failure.
+
+Logs go to stderr. `DEBUG` records one line per Loro change with doc path,
+operation, block ids, version vector and delta sequence; `INFO` records file
+adds/moves, count changes, rebuilds and flushes. Output is text or `--json`;
+JSON logs are deferred to a later version. Network sync is explicitly out of
+scope for v1: there is no sync log or outbox. `rpc::RpcServer` exposes it as JSON-RPC 2.0 over any transport (Tauri IPC, Flutter channels, WebSockets):
 
 | Method | Purpose |
 | --- | --- |
@@ -41,6 +88,12 @@ There is exactly one: the Markdown/Loro mutation API (`data.doc.*`, `data.mutate
 | `data.lint` | Schema, mdbook-lint and HYALO rules over one document |
 | `data.mutate` | `set`, `delete`, `append` against a `NodeHandle` |
 | `data.subscribe` / `data.unsubscribe` | Register for re-emission after a CRDT op |
+
+Higher-level v1 APIs live in `hirn_data::api` and back the CLI directly:
+`init_project`, `read_document`, `cat_document`, `find`, `find_for_write`,
+`query_sql_named`, `query_graph`, `summary`, `doctor_at`, `set_properties`,
+`new_document`, `move_with_links`, `lint_project`, `lint_fix`, `rebuild`,
+`check_freshness`, `compact_storage` and `embed_pending`.
 
 ## Measured Cost
 

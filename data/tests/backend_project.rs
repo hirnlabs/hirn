@@ -78,6 +78,110 @@ impl VectorIndex for StubEmbedder {
 }
 
 #[test]
+fn concurrent_backends_merge_distinct_property_sets() {
+    let dir = fixture();
+    let doc = DocPath::new("notes/first.md");
+    let mut left = DataBackend::open(dir.path()).unwrap();
+    let mut right = DataBackend::open(dir.path()).unwrap();
+    left.load(&doc).unwrap();
+    right.load(&doc).unwrap();
+
+    left.document(&doc)
+        .unwrap()
+        .set_property("left", &PropertyValue::String("one".into()))
+        .unwrap();
+    left.flush(&doc).unwrap();
+
+    right
+        .document(&doc)
+        .unwrap()
+        .set_property("right", &PropertyValue::String("two".into()))
+        .unwrap();
+    right.flush(&doc).unwrap();
+
+    let mut reloaded = DataBackend::open(dir.path()).unwrap();
+    let loaded = reloaded.load(&doc).unwrap();
+    assert_eq!(
+        loaded.snapshot.property("left"),
+        Some(&PropertyValue::String("one".into()))
+    );
+    assert_eq!(
+        loaded.snapshot.property("right"),
+        Some(&PropertyValue::String("two".into()))
+    );
+}
+
+#[test]
+fn freshness_reports_new_changed_and_missing_files() {
+    let dir = fixture();
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+    assert!(backend.check_freshness().unwrap().fresh);
+
+    write_file(dir.path(), "notes/third.md", "---\ntitle: Third\n---\n");
+    let report = backend.check_freshness().unwrap();
+    assert_eq!(report.new_files, vec!["notes/third.md".to_string()]);
+
+    backend.rebuild_index().unwrap();
+    let first = dir.path().join("notes/first.md");
+    std::fs::write(
+        &first,
+        format!("{}\nchanged\n", std::fs::read_to_string(&first).unwrap()),
+    )
+    .unwrap();
+    let report = backend.check_freshness().unwrap();
+    assert_eq!(report.changed_files, vec!["notes/first.md".to_string()]);
+
+    std::fs::remove_file(dir.path().join("notes/second.md")).unwrap();
+    let report = backend.check_freshness().unwrap();
+    assert!(
+        report
+            .missing_files
+            .contains(&"notes/second.md".to_string())
+    );
+    assert!(
+        report
+            .orphaned_documents
+            .contains(&"notes/second.md".to_string())
+    );
+}
+
+#[test]
+fn rebuild_keeps_existing_vectors() {
+    let dir = fixture();
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+    let doc = DocPath::new("notes/first.md");
+    let loaded = backend.load_existing(&doc).unwrap();
+    let block = loaded
+        .snapshot
+        .blocks
+        .iter()
+        .find(|block| !block.text.trim().is_empty())
+        .unwrap();
+    hirn_data::tier3::sqlite::write_chunk_hash(
+        backend.index_mut(),
+        &doc,
+        block.id.as_str(),
+        &hirn_data::tier3::vector::chunk_hash(&block.text),
+    )
+    .unwrap();
+    hirn_data::tier3::sqlite::upsert_vector(
+        backend.index_mut(),
+        &doc,
+        block.id.as_str(),
+        &vec![0.125; hirn_data::EMBEDDING_DIM],
+    )
+    .unwrap();
+    let before = hirn_data::tier3::sqlite::read_vectors(backend.index(), &doc).unwrap();
+    assert_eq!(before.len(), 1);
+
+    backend.rebuild_index_preserving_vectors().unwrap();
+    let after = hirn_data::tier3::sqlite::read_vectors(backend.index(), &doc).unwrap();
+    assert_eq!(after, before, "rebuild deleted preserved embeddings");
+}
+
+#[test]
 fn backend_loads_a_document_and_derives_every_index() {
     let dir = fixture();
     let mut backend = DataBackend::open(dir.path()).unwrap();
@@ -363,7 +467,7 @@ fn deleting_a_document_clears_every_tier() {
 
     std::fs::remove_file(dir.path().join("notes/second.md")).unwrap();
     backend.index_mut().delete_document(&doc).unwrap();
-    backend.graph_mut().delete_document(&doc).unwrap();
+    backend.graph_mut().unwrap().delete_document(&doc).unwrap();
 
     let rows = backend
         .query_sql("SELECT count(*) AS n FROM documents WHERE doc_path = 'notes/second.md'")

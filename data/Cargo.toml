@@ -8,8 +8,14 @@ rust-version = "1.99"
 name = "hirn_data"
 path = "src/lib.rs"
 
+[[bin]]
+name = "hirn-data"
+path = "src/main.rs"
+
 [dependencies]
 blake3 = "1.5"
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.4"
 dirs = "5.0"
 grafeo = { version = "=0.6.0", features = ["cypher"] }
 hyalo-core = "=0.25.0"

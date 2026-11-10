@@ -1,8 +1,14 @@
 //! Persistence of Loro documents at `<project>/.hirn/docs/<path>.loro`.
 //!
-//! Deltas append as separate files next to the snapshot; at 100 operations the
-//! log compacts into a single snapshot that keeps the complete version vector
-//! (HIR-82 resolution).
+//! Deltas append as uniquely named files next to the snapshot. `watch`
+//! periodically folds them into a fresh snapshot. Compaction is never implicit
+//! in a mutation: two processes would otherwise race to overwrite snapshots.
+//!
+//! The journal is deliberately lock-free across processes. Every save appends
+//! a uniquely named delta, and only the deltas a process actually folded into
+//! its snapshot are removed during compaction. A delta written concurrently by
+//! another process therefore survives, replays idempotently on the next load,
+//! and merges through Loro.
 
 use std::path::{Path, PathBuf};
 
@@ -10,9 +16,6 @@ use crate::error::{Error, Result};
 use crate::types::{DocPath, ProjectLayout};
 
 use super::doc::LoroDocument;
-
-/// Compact once the op log passes this many operations.
-pub const COMPACTION_THRESHOLD: usize = 100;
 
 /// Loads and saves per-document Loro state.
 pub struct LoroStore {
@@ -49,40 +52,97 @@ impl LoroStore {
         } else {
             LoroDocument::new()
         };
+        let mut folded = Vec::new();
         for delta in self.delta_paths(doc)? {
             let bytes = std::fs::read(&delta).map_err(|e| Error::io(&delta, e))?;
             document.apply_updates(&bytes)?;
+            folded.push(delta);
         }
+        document.set_loaded_deltas(folded);
+        // Everything just replayed is already on disk; a later save should not
+        // append those operations again.
+        document.mark_saved();
         Ok(document)
     }
 
-    /// Persist a document, compacting when the op log has grown past
-    /// [`COMPACTION_THRESHOLD`].
+    /// Persist a document.
+    ///
+    /// A document with no snapshot gets one; otherwise every save appends an
+    /// incremental delta. Compaction is maintenance work (`watch`) rather than
+    /// an implicit side effect of a mutation, so two processes never race to
+    /// overwrite each other's snapshot.
     pub fn save(&self, doc: &DocPath, document: &LoroDocument) -> Result<()> {
         let path = self.path_for(doc);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
-        let frontier = document.version_vector();
-        let last_compacted = self.last_compacted_ops(doc)?;
-        let current_ops = document.oplog_len();
-        let ops_since_compact = current_ops.saturating_sub(last_compacted);
 
-        if ops_since_compact >= COMPACTION_THRESHOLD || !path.exists() {
+        if !path.exists() {
             let bytes = document.export_snapshot()?;
+            let folded = document.loaded_deltas();
             write_atomic(&path, &bytes)?;
-            for delta in self.delta_paths(doc)? {
-                let _ = std::fs::remove_file(delta);
+            // Only remove deltas this process actually replayed into the
+            // snapshot. A concurrent writer's delta was never in `folded`, so
+            // it survives and merges on the next load.
+            for delta in folded {
+                match std::fs::remove_file(&delta) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(Error::io(&delta, error)),
+                }
             }
-            self.remember_compacted_ops(doc, current_ops)?;
-            return self.remember_version(doc, &frontier);
+            document.clear_loaded_deltas();
+            document.mark_saved();
+            return Ok(());
         }
-        // Each delta holds only the operations written since the last save,
-        // which is what keeps the log small between compactions.
-        let delta_path = self.next_delta_path(doc)?;
-        let bytes = document.export_updates(&self.saved_version(doc)?)?;
+
+        // Append only operations added since the snapshot or the last delta.
+        // Re-exporting the snapshot history from a fresh process can create
+        // duplicate list elements when two processes merge.
+        let base = document.saved_version();
+        if document.version_vector() == base {
+            return Ok(());
+        }
+        let delta_path = self.new_delta_path(doc);
+        let bytes = document.export_updates(&base)?;
         write_atomic(&delta_path, &bytes)?;
-        self.remember_version(doc, &frontier)
+        document.remember_loaded_delta(delta_path);
+        document.mark_saved();
+        Ok(())
+    }
+
+    /// True when a document has delta files waiting to be folded.
+    pub fn needs_compaction(&self, doc: &DocPath) -> Result<bool> {
+        Ok(!self.delta_paths(doc)?.is_empty())
+    }
+
+    /// Fold all deltas this process can see into a fresh snapshot.
+    ///
+    /// Returns false when there was nothing to compact. Deltas appended by a
+    /// concurrent writer after [`Self::load`] are not in `loaded_deltas`, so
+    /// they survive and replay on the next load.
+    pub fn compact(&self, doc: &DocPath) -> Result<bool> {
+        let document = self.load(doc)?;
+        let folded = document.loaded_deltas();
+        if folded.is_empty() {
+            return Ok(false);
+        }
+        let path = self.path_for(doc);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        }
+        let bytes = document.export_snapshot()?;
+        write_atomic(&path, &bytes)?;
+        for delta in folded {
+            match std::fs::remove_file(&delta) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::io(&delta, error)),
+            }
+        }
+        document.clear_loaded_deltas();
+        document.mark_saved();
+        Ok(true)
     }
 
     /// Delete a document's snapshot and deltas.
@@ -94,56 +154,49 @@ impl LoroStore {
         for delta in self.delta_paths(doc)? {
             let _ = std::fs::remove_file(delta);
         }
-        let _ = std::fs::remove_file(self.version_path(doc));
-        let _ = std::fs::remove_file(self.compacted_ops_path(doc));
         Ok(())
     }
 
-    fn last_compacted_ops(&self, doc: &DocPath) -> Result<usize> {
-        let path = self.compacted_ops_path(doc);
-        if !path.exists() {
-            return Ok(0);
+    /// Move a document's snapshot and deltas to a new document path.
+    pub fn move_document(&self, from: &DocPath, to: &DocPath) -> Result<()> {
+        let from_base = self.path_for(from);
+        let to_base = self.path_for(to);
+        if let Some(parent) = to_base.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
-        let content = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
-        Ok(content.trim().parse::<usize>().unwrap_or(0))
-    }
-
-    fn remember_compacted_ops(&self, doc: &DocPath, ops: usize) -> Result<()> {
-        let path = self.compacted_ops_path(doc);
-        write_atomic(&path, ops.to_string().as_bytes())
-    }
-
-    fn compacted_ops_path(&self, doc: &DocPath) -> PathBuf {
-        self.path_for(doc).with_extension("loro.compacted_ops")
-    }
-
-    /// The version already persisted for a document: the snapshot's frontier
-    /// plus every delta written after it.
-    fn saved_version(&self, doc: &DocPath) -> Result<loro::VersionVector> {
-        let path = self.version_path(doc);
-        if !path.exists() {
-            return Ok(loro::VersionVector::default());
+        if from_base.exists() {
+            std::fs::rename(&from_base, &to_base).map_err(|e| Error::io(&from_base, e))?;
         }
-        let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-        Ok(loro::VersionVector::decode(&bytes)?)
+        let folded = self.delta_paths(from)?;
+        for delta in folded {
+            let suffix = delta
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| {
+                    name.strip_prefix(
+                        from_base
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or_default(),
+                    )
+                })
+                .unwrap_or("");
+            let target = PathBuf::from(format!("{}{}", to_base.to_string_lossy(), suffix));
+            std::fs::rename(&delta, &target).map_err(|e| Error::io(&delta, e))?;
+        }
+        Ok(())
     }
 
-    fn remember_version(&self, doc: &DocPath, version: &loro::VersionVector) -> Result<()> {
-        let path = self.version_path(doc);
-        write_atomic(&path, &version.encode())
-    }
-
-    fn version_path(&self, doc: &DocPath) -> PathBuf {
-        self.path_for(doc).with_extension("loro.vv")
-    }
-
-    fn next_delta_path(&self, doc: &DocPath) -> Result<PathBuf> {
+    fn new_delta_path(&self, doc: &DocPath) -> PathBuf {
         let base = self.path_for(doc);
         let mut counter = 0usize;
         loop {
-            let candidate = base.with_extension(format!("loro.{counter}.delta"));
+            let candidate =
+                base.with_extension(format!("loro.{counter}.{}.delta", nanoid::nanoid!(8)));
+            // `create_new` at write time is the real guard; this keeps the
+            // common case from even attempting a collision.
             if !candidate.exists() {
-                return Ok(candidate);
+                return candidate;
             }
             counter += 1;
         }
@@ -169,23 +222,50 @@ impl LoroStore {
                 deltas.push(entry.path());
             }
         }
-        deltas.sort();
+        deltas.sort_by_key(|path| delta_sequence(path));
         Ok(deltas)
     }
 }
 
-/// Write bytes to `path` through a temporary file, fsync and rename.
+/// Sequence number embedded in a `*.loro.<n>.<id>.delta` filename.
+fn delta_sequence(path: &Path) -> usize {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| {
+            name.strip_suffix(".delta")?
+                .rsplit('.')
+                .nth(1)?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// Write bytes to `path` through a uniquely named temporary file, fsync and
+/// rename. Unique names make concurrent writers safe: no two processes share a
+/// temporary path.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-    let tmp = path.with_extension("tmp");
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "hirn".to_string());
+    let tmp = parent.join(format!(".{name}.{}.tmp", nanoid::nanoid!(8)));
     {
-        let mut file = std::fs::File::create(&tmp).map_err(|e| Error::io(&tmp, e))?;
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| Error::io(&tmp, e))?;
         file.write_all(bytes).map_err(|e| Error::io(&tmp, e))?;
         file.sync_all().map_err(|e| Error::io(&tmp, e))?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| Error::io(path, e))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        Error::io(path, e)
+    })?;
     Ok(())
 }

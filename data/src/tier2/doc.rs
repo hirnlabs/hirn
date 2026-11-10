@@ -1,5 +1,8 @@
 //! The Loro document schema: `frontmatter` map plus `blocks` movable list.
 
+use std::path::PathBuf;
+use std::sync::Mutex;
+
 use loro::{
     ExportMode, LoroDoc, LoroMap, LoroMovableList, LoroResult, LoroText, LoroValue,
     ValueOrContainer,
@@ -17,6 +20,10 @@ pub const BLOCKS: &str = "blocks";
 /// A document's Loro state.
 pub struct LoroDocument {
     doc: LoroDoc,
+    loaded_deltas: Mutex<Vec<PathBuf>>,
+    /// Version already covered by the snapshot or the last delta this process
+    /// wrote. New deltas export only operations after this point.
+    saved_version: Mutex<loro::VersionVector>,
 }
 
 impl LoroDocument {
@@ -24,6 +31,57 @@ impl LoroDocument {
     pub fn new() -> Self {
         Self {
             doc: LoroDoc::new(),
+            loaded_deltas: Mutex::new(Vec::new()),
+            saved_version: Mutex::new(loro::VersionVector::default()),
+        }
+    }
+
+    /// Version covered by the snapshot or the last delta this process wrote.
+    pub(crate) fn saved_version(&self) -> loro::VersionVector {
+        self.saved_version
+            .lock()
+            .map(|version| version.clone())
+            .unwrap_or_default()
+    }
+
+    /// Mark the current version as persisted.
+    pub(crate) fn mark_saved(&self) {
+        if let Ok(mut saved) = self.saved_version.lock() {
+            *saved = self.doc.oplog_vv();
+        }
+    }
+
+    /// Record which delta files were replayed into this document.
+    pub(crate) fn set_loaded_deltas(&self, paths: Vec<PathBuf>) {
+        if let Ok(mut loaded) = self.loaded_deltas.lock() {
+            *loaded = paths;
+        }
+    }
+
+    /// The deltas replayed into this document since it was loaded.
+    pub(crate) fn loaded_deltas(&self) -> Vec<PathBuf> {
+        self.loaded_deltas
+            .lock()
+            .map(|loaded| loaded.clone())
+            .unwrap_or_default()
+    }
+
+    /// Number of replayed deltas, for debug logging.
+    pub fn loaded_delta_count(&self) -> usize {
+        self.loaded_deltas().len()
+    }
+
+    /// Remember a delta this process just appended.
+    pub(crate) fn remember_loaded_delta(&self, path: PathBuf) {
+        if let Ok(mut loaded) = self.loaded_deltas.lock() {
+            loaded.push(path);
+        }
+    }
+
+    /// Forget folded deltas after compaction.
+    pub(crate) fn clear_loaded_deltas(&self) {
+        if let Ok(mut loaded) = self.loaded_deltas.lock() {
+            loaded.clear();
         }
     }
 
@@ -38,7 +96,12 @@ impl LoroDocument {
     pub fn import(bytes: &[u8]) -> Result<Self> {
         let doc = LoroDoc::new();
         doc.import(bytes)?;
-        Ok(Self { doc })
+        let saved_version = doc.oplog_vv();
+        Ok(Self {
+            doc,
+            loaded_deltas: Mutex::new(Vec::new()),
+            saved_version: Mutex::new(saved_version),
+        })
     }
 
     /// The underlying Loro document.

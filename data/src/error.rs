@@ -25,6 +25,8 @@ pub enum Error {
     Sqlite(String),
     /// The graph engine rejected an operation.
     Graph(String),
+    /// Another process holds the graph engine's exclusive file lock.
+    GraphLocked(String),
     /// An embedding could not be produced.
     Embedding(String),
     /// The caller asked for something that does not exist.
@@ -54,6 +56,7 @@ impl fmt::Display for Error {
             Self::Loro(msg) => write!(f, "loro error: {msg}"),
             Self::Sqlite(msg) => write!(f, "sqlite error: {msg}"),
             Self::Graph(msg) => write!(f, "graph error: {msg}"),
+            Self::GraphLocked(msg) => write!(f, "graph error: {msg}"),
             Self::Embedding(msg) => write!(f, "embedding error: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Invalid(msg) => write!(f, "invalid request: {msg}"),

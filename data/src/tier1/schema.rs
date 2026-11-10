@@ -25,6 +25,9 @@ pub struct RawTypeSchema {
     /// Filename template for new documents of this type.
     #[serde(default)]
     pub filename: Option<String>,
+    /// Required body sections in order, each `"## Heading"`.
+    #[serde(default, alias = "required-sections")]
+    pub required_sections: Vec<String>,
     /// Default values applied to new documents.
     #[serde(default)]
     pub defaults: std::collections::BTreeMap<String, String>,
@@ -167,7 +170,7 @@ pub fn schema_config(folders: &[TypeFolder]) -> SchemaConfig {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             properties: std::collections::HashMap::new(),
-            required_sections: Vec::new(),
+            required_sections: folder.schema.required_sections.clone(),
         };
         for (key, prop) in &folder.schema.properties {
             if let Some(constraint) = constraint_for(prop) {

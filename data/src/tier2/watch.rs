@@ -93,6 +93,15 @@ impl Watcher {
         root: impl AsRef<Path>,
         on_event: impl Fn(FileEvent) + Send + 'static,
     ) -> Result<Self> {
+        Self::start_with_debounce(root, DEBOUNCE, on_event)
+    }
+
+    /// Start watching with an explicit debounce interval.
+    pub fn start_with_debounce(
+        root: impl AsRef<Path>,
+        debounce: Duration,
+        on_event: impl Fn(FileEvent) + Send + 'static,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let base = root.clone();
         let (sender, receiver) = std::sync::mpsc::channel::<(PathBuf, FileEventKind)>();
@@ -129,7 +138,7 @@ impl Watcher {
                 if worker_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                match receiver.recv_timeout(DEBOUNCE) {
+                match receiver.recv_timeout(debounce) {
                     Ok((relative, kind)) => {
                         pending
                             .entry(relative.clone())

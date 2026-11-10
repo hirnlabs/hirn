@@ -148,7 +148,7 @@ fn append_then_edit_keeps_other_blocks() {
 }
 
 #[test]
-fn store_compacts_after_threshold_and_reloads() {
+fn store_appends_deltas_and_compacts_on_request() {
     let dir = tempfile::tempdir().unwrap();
     let store = LoroStore::new(dir.path());
     let doc = DocPath::new("folder/note.md");
@@ -165,25 +165,27 @@ fn store_compacts_after_threshold_and_reloads() {
         "reload restores the document"
     );
 
-    // Push the op log past the compaction threshold and save again.
-    for index in 0..hirn_data::tier2::store::COMPACTION_THRESHOLD {
-        document
-            .append_block(BlockKind::Paragraph, &format!("block {index}"))
-            .unwrap();
-    }
+    document
+        .append_block(BlockKind::Paragraph, "new block")
+        .unwrap();
     store.save(&doc, &document).unwrap();
     let delta_files: Vec<_> = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
         .filter_map(std::result::Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".delta"))
         .collect();
-    assert!(delta_files.is_empty(), "compaction removes appended deltas");
+    assert_eq!(delta_files.len(), 1, "save appends a delta");
+
+    assert!(store.compact(&doc).unwrap(), "compaction folds the delta");
+    let delta_files: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".delta"))
+        .collect();
+    assert!(delta_files.is_empty(), "compaction removes folded deltas");
 
     let reloaded = store.load(&doc).unwrap();
-    assert_eq!(
-        snapshot_from_doc(reloaded.raw()).unwrap().blocks.len(),
-        3 + hirn_data::tier2::store::COMPACTION_THRESHOLD
-    );
+    assert_eq!(snapshot_from_doc(reloaded.raw()).unwrap().blocks.len(), 4);
 }
 
 #[test]

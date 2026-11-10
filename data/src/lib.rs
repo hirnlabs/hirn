@@ -42,10 +42,12 @@
 //! Operations that only read (`query`, `lint`, `snapshot_readonly`) never
 //! write; every mutation goes through the CRDT and one flush.
 
+pub mod api;
 pub mod backend;
 pub mod error;
 pub mod projection;
 pub mod rpc;
+mod search;
 pub mod tier1;
 pub mod tier2;
 pub mod tier3;

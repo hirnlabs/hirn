@@ -370,6 +370,19 @@ pub enum PropertyType {
 }
 
 impl PropertyType {
+    /// Parse the `schema.toml` spelling of a property type.
+    pub fn from_schema_kind(kind: &str) -> Option<Self> {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "null" => Some(Self::Null),
+            "boolean" | "bool" => Some(Self::Boolean),
+            "number" | "integer" | "float" => Some(Self::Number),
+            "string" | "text" => Some(Self::String),
+            "list" | "array" | "object-list" => Some(Self::List),
+            "map" | "object" => Some(Self::Map),
+            _ => None,
+        }
+    }
+
     /// The SQLite storage class a property of this type maps to.
     pub fn sql_type(&self) -> &'static str {
         match self {

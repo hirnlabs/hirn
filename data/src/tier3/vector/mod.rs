@@ -44,8 +44,20 @@ impl SqliteVectorIndex {
         options.model_name = MODEL;
         options.cache_dir = cache_dir;
         options.show_download_progress = false;
-        let embedder =
-            TextEmbedding::try_new(options).map_err(|e| Error::Embedding(e.to_string()))?;
+        // `fastembed`/`ort` panics when the installed ONNX Runtime is
+        // incompatible. `rebuild` and `watch` treat embeddings as optional, so
+        // turn that panic into an ordinary error they can fall back from. The
+        // hook is temporarily silenced because the fallback path reports the
+        // same condition as a warning.
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let initialised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TextEmbedding::try_new(options)
+        }));
+        std::panic::set_hook(previous_hook);
+        let embedder = initialised
+            .map_err(|_| Error::Embedding("embedding runtime could not be initialised".into()))?
+            .map_err(|e| Error::Embedding(e.to_string()))?;
         Ok(Self {
             db: Mutex::new(db),
             embedder: Mutex::new(embedder),

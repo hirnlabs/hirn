@@ -23,16 +23,43 @@ pub struct GraphIndex {
 }
 
 impl GraphIndex {
-    /// Open or create `<project>/.hirn/graph.grafeo`.
-    pub fn open(project_root: impl AsRef<Path>) -> Result<Self> {
+    /// Try to open or create `<project>/.hirn/graph.grafeo` once.
+    pub fn try_open(project_root: impl AsRef<Path>) -> Result<Self> {
         let root = project_root.as_ref();
         let hirn_dir = root.join(".hirn");
         if !hirn_dir.exists() {
             std::fs::create_dir_all(&hirn_dir).map_err(|e| Error::io(&hirn_dir, e))?;
         }
-        Ok(Self {
-            db: GrafeoDB::open(hirn_dir.join("graph.grafeo"))?,
-        })
+        let graph_path = hirn_dir.join("graph.grafeo");
+        let db = GrafeoDB::open(&graph_path).map_err(|error| {
+            let message = error.to_string();
+            if message.contains("locked by another process") {
+                Error::GraphLocked(message)
+            } else {
+                Error::Graph(message)
+            }
+        })?;
+        Ok(Self { db })
+    }
+
+    /// Open or create `<project>/.hirn/graph.grafeo`.
+    pub fn open(project_root: impl AsRef<Path>) -> Result<Self> {
+        let root = project_root.as_ref();
+        // Grafeo takes an exclusive process lock on its file. Two CLI
+        // invocations are allowed to overlap, so wait briefly for the writer
+        // to finish instead of failing the whole command.
+        let mut last_error = None;
+        for _ in 0..50 {
+            match Self::try_open(root) {
+                Ok(db) => return Ok(db),
+                Err(Error::GraphLocked(message)) => {
+                    last_error = Some(Error::GraphLocked(message));
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::Graph("could not open graph".into())))
     }
 
     /// An in-memory graph, for tests.
@@ -139,7 +166,12 @@ impl GraphIndex {
     }
 
     /// Run an openCypher query and return the rows as JSON.
+    ///
+    /// Tier 3 is read-only. Grafeo has no statement read-only flag, so reject
+    /// the write clauses before execution. String literals are skipped so a
+    /// pattern or title containing `DELETE` stays queryable.
     pub fn query(&self, cypher: &str) -> Result<Vec<serde_json::Value>> {
+        reject_cypher_writes(cypher)?;
         let result = self.db.execute_language(cypher, "cypher", None)?;
         let columns = result.columns.clone();
         let mut out = Vec::new();
@@ -289,6 +321,45 @@ impl GraphIndex {
         )?;
         Ok(id)
     }
+}
+
+/// Reject openCypher write clauses, ignoring string literals.
+fn reject_cypher_writes(cypher: &str) -> Result<()> {
+    const WRITE_CLAUSES: &[&str] = &[
+        "CREATE", "MERGE", "DELETE", "DETACH", "SET", "REMOVE", "DROP", "LOAD", "FOREACH",
+    ];
+    let mut cleaned = String::with_capacity(cypher.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in cypher.chars() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active {
+                quote = None;
+            }
+            cleaned.push(' ');
+            continue;
+        }
+        if character == '\'' || character == '"' {
+            quote = Some(character);
+            cleaned.push(' ');
+        } else {
+            cleaned.push(character.to_ascii_uppercase());
+        }
+    }
+    let tokens: Vec<&str> = cleaned
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.iter().any(|token| WRITE_CLAUSES.contains(token)) {
+        return Err(Error::Invalid(
+            "Tier 3 graph queries are read-only: write clauses are not permitted".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn value_to_json(value: Option<&Value>) -> serde_json::Value {

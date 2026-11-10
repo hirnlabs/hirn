@@ -88,6 +88,17 @@ impl IndexDb {
         sqlite::derive_document(self, doc, type_name, snapshot)
     }
 
+    /// Write derived rows and the freshness fingerprint together.
+    pub fn derive_document_with_file(
+        &mut self,
+        doc: &DocPath,
+        type_name: Option<&TypeName>,
+        snapshot: &crate::projection::DocumentSnapshot,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        sqlite::derive_document_with_file(self, doc, type_name, snapshot, path)
+    }
+
     /// Replace a document's rows in `blocks` and `blocks_fts`.
     pub fn replace_blocks(&mut self, doc: &DocPath, blocks: &[Block]) -> Result<()> {
         sqlite::replace_blocks(self, doc, blocks)
@@ -103,14 +114,79 @@ impl IndexDb {
         sqlite::clear(self)
     }
 
+    /// Remove text-derived rows while preserving vector rows and hashes.
+    pub fn clear_derived(&mut self) -> Result<()> {
+        sqlite::clear_derived(self)
+    }
+
     /// Number of stored chunk embeddings.
     pub fn vector_count(&self) -> Result<usize> {
         sqlite::count_vectors(self)
     }
 
+    /// Number of indexed non-empty blocks.
+    pub fn embeddable_block_count(&self) -> Result<usize> {
+        sqlite::count_embeddable_blocks(self)
+    }
+
+    /// Checkpoint the SQLite write-ahead log when possible.
+    pub fn checkpoint(&self) -> Result<()> {
+        sqlite::checkpoint(self)
+    }
+
+    /// Document paths with at least one embedding.
+    pub fn vector_doc_paths(&self) -> Result<Vec<String>> {
+        sqlite::vector_document_paths(self)
+    }
+
+    /// Record the Markdown file fingerprint behind a document's index rows.
+    pub fn record_file(&mut self, doc: &DocPath, path: &Path) -> Result<()> {
+        sqlite::record_file(self, doc, path)
+    }
+
+    /// Remove a document's recorded file fingerprint.
+    pub fn forget_file(&mut self, doc: &DocPath) -> Result<()> {
+        sqlite::forget_file(self, doc)
+    }
+
+    /// Read every file fingerprint.
+    pub fn file_fingerprints(
+        &self,
+    ) -> Result<std::collections::HashMap<String, sqlite::FileFingerprint>> {
+        sqlite::file_fingerprints(self)
+    }
+
+    /// Read an index metadata value.
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        sqlite::meta(self, key)
+    }
+
+    /// Write an index metadata value.
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        sqlite::set_meta(self, key, value)
+    }
+
     /// Run a read-only `SELECT` and return the rows as JSON objects.
     pub fn query_sql(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
         sqlite::query_sql(self, sql)
+    }
+
+    /// Run a read-only `SELECT` with JSON bind parameters.
+    pub fn query_sql_params(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+    ) -> Result<Vec<serde_json::Value>> {
+        sqlite::query_sql_params(self, sql, params)
+    }
+
+    /// Run a read-only `SELECT` with named bind parameters.
+    pub fn query_sql_named(
+        &self,
+        sql: &str,
+        params: &[(String, serde_json::Value)],
+    ) -> Result<Vec<serde_json::Value>> {
+        sqlite::query_sql_named(self, sql, params)
     }
 
     /// BM25 full-text search over block text.
