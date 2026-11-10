@@ -182,6 +182,55 @@ fn rebuild_keeps_existing_vectors() {
 }
 
 #[test]
+fn move_preserves_vectors_for_the_moved_document() {
+    let dir = fixture();
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+    let from = DocPath::new("notes/first.md");
+    let to = DocPath::new("notes/moved.md");
+    let loaded = backend.load_existing(&from).unwrap();
+    let block = loaded
+        .snapshot
+        .blocks
+        .iter()
+        .find(|block| !block.text.trim().is_empty())
+        .unwrap();
+    let hash = hirn_data::tier3::vector::chunk_hash(&block.text);
+    hirn_data::tier3::sqlite::write_chunk_hash(
+        backend.index_mut(),
+        &from,
+        block.id.as_str(),
+        &hash,
+    )
+    .unwrap();
+    hirn_data::tier3::sqlite::upsert_vector(
+        backend.index_mut(),
+        &from,
+        block.id.as_str(),
+        &vec![0.25; hirn_data::EMBEDDING_DIM],
+    )
+    .unwrap();
+    let before = hirn_data::tier3::sqlite::read_vectors(backend.index(), &from).unwrap();
+
+    backend.move_with_links(&from, &to, true).unwrap();
+
+    let after = hirn_data::tier3::sqlite::read_vectors(backend.index(), &to).unwrap();
+    assert_eq!(after, before, "move lost the moved document's embeddings");
+    assert!(
+        hirn_data::tier3::sqlite::read_vectors(backend.index(), &from)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        hirn_data::tier3::sqlite::read_chunk_hashes(backend.index(), &to)
+            .unwrap()
+            .get(block.id.as_str())
+            .map(String::as_str),
+        Some(hash.as_str())
+    );
+}
+
+#[test]
 fn backend_loads_a_document_and_derives_every_index() {
     let dir = fixture();
     let mut backend = DataBackend::open(dir.path()).unwrap();

@@ -104,6 +104,11 @@ impl IndexDb {
         sqlite::replace_blocks(self, doc, blocks)
     }
 
+    /// Move a document's embeddings and chunk hashes to a new path.
+    pub fn move_vectors(&mut self, from: &DocPath, to: &DocPath) -> Result<()> {
+        sqlite::move_vectors(self, from, to)
+    }
+
     /// Remove a document from every derived table.
     pub fn delete_document(&mut self, doc: &DocPath) -> Result<()> {
         sqlite::delete_document(self, doc)

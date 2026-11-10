@@ -66,6 +66,22 @@ related: \"[[notes/01-first]]\"
 Link back [[notes/01-first]].
 ";
 
+const NESTED: &str = "---
+title: Nested Note
+status: todo
+meta:
+  owner: alice
+refs:
+  - id: 2
+    kind: external
+---
+# Nested Note
+
+## Notes
+
+Nested body only.
+";
+
 fn write(root: &Path, relative: &str, contents: &str) {
     let path = root.join(relative);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -267,6 +283,7 @@ fn new_strict_placeholder_sequence_and_path_safety() {
 #[test]
 fn find_selectors_and_summary_match_the_fixture() {
     let dir = fixture();
+    write(dir.path(), "notes/03-nested.md", NESTED);
     init(dir.path());
 
     let text = run(dir.path(), &["find", "Embedded", "--json"]);
@@ -288,6 +305,17 @@ fn find_selectors_and_summary_match_the_fixture() {
     assert!(ordering.status.success(), "{}", stderr(&ordering));
     assert_eq!(json(&ordering)[0]["doc_path"], "notes/01-first.md");
 
+    let nested = run(
+        dir.path(),
+        &["find", "--property", "meta.owner=alice", "--json"],
+    );
+    assert!(nested.status.success(), "{}", stderr(&nested));
+    assert_eq!(json(&nested)[0]["doc_path"], "notes/03-nested.md");
+
+    let list = run(dir.path(), &["find", "--property", "refs.id=2", "--json"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    assert_eq!(json(&list)[0]["doc_path"], "notes/03-nested.md");
+
     let tag = run(dir.path(), &["find", "--tag", "beta", "--json"]);
     assert_eq!(json(&tag)[0]["doc_path"], "notes/02-second.md");
 
@@ -306,7 +334,7 @@ fn find_selectors_and_summary_match_the_fixture() {
         ],
     );
     let names = json(&filenames);
-    assert_eq!(names.as_array().unwrap().len(), 2);
+    assert_eq!(names.as_array().unwrap().len(), 3);
     assert!(
         names
             .as_array()
@@ -318,10 +346,10 @@ fn find_selectors_and_summary_match_the_fixture() {
     let summary = run(dir.path(), &["summary", "--json"]);
     assert!(summary.status.success(), "{}", stderr(&summary));
     let summary = json(&summary);
-    assert_eq!(summary["documents"], 2);
-    assert_eq!(summary["files"], 2);
+    assert_eq!(summary["documents"], 3);
+    assert_eq!(summary["files"], 3);
     assert_eq!(summary["types"][0]["name"], "notes");
-    assert_eq!(summary["types"][0]["documents"], 2);
+    assert_eq!(summary["types"][0]["documents"], 3);
     assert_eq!(summary["tags"].as_array().unwrap().len(), 2);
     assert_eq!(summary["links"], 2);
     assert_eq!(summary["freshness"]["fresh"], true);
@@ -374,6 +402,40 @@ fn query_binds_parameters_and_refuses_writes() {
         ],
     );
     assert!(graph.status.success(), "{}", stderr(&graph));
+
+    let csv = run(
+        dir.path(),
+        &[
+            "query",
+            "SELECT title FROM documents ORDER BY doc_path",
+            "--csv",
+        ],
+    );
+    assert!(csv.status.success(), "{}", stderr(&csv));
+    assert!(stdout(&csv).starts_with("title\nFirst Note\nSecond Note"));
+
+    let many = run(
+        dir.path(),
+        &[
+            "query",
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1001) SELECT x FROM n",
+            "--json",
+        ],
+    );
+    assert!(many.status.success(), "{}", stderr(&many));
+    assert!(stderr(&many).contains("1001 rows"), "{}", stderr(&many));
+
+    let silenced = run(
+        dir.path(),
+        &[
+            "query",
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1001) SELECT x FROM n",
+            "--json",
+            "--all",
+        ],
+    );
+    assert!(silenced.status.success(), "{}", stderr(&silenced));
+    assert!(!stderr(&silenced).contains("1001 rows"));
 }
 
 #[test]
@@ -482,7 +544,7 @@ fn mv_rewrites_wikilinks_markdown_and_frontmatter_links() {
     write(
         dir.path(),
         "notes/03-third.md",
-        "---\ntitle: Third\nstatus: done\n---\n# Third\n\n## Notes\n\n[[notes/renamed]]\n",
+        "---\ntitle: Third\nstatus: done\n---\n# Third\n\n## Notes\n\n[[notes/renamed]] and [renamed](notes/renamed.md).\n",
     );
     let rebuilt = run(dir.path(), &["rebuild", "--no-vectors"]);
     assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
@@ -490,6 +552,46 @@ fn mv_rewrites_wikilinks_markdown_and_frontmatter_links() {
     let preview = run(dir.path(), &["mv", "notes/renamed.md", "notes/again.md"]);
     assert_eq!(preview.status.code(), Some(1));
     assert!(!dir.path().join("notes/again.md").exists());
+
+    let moved_again = run(
+        dir.path(),
+        &[
+            "mv",
+            "notes/renamed.md",
+            "notes/again.md",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(moved_again.status.success(), "{}", stderr(&moved_again));
+    let third = std::fs::read_to_string(dir.path().join("notes/03-third.md")).unwrap();
+    assert!(third.contains("[[notes/again]]"), "{third}");
+    assert!(third.contains("[renamed](notes/again.md)"), "{third}");
+
+    write(
+        dir.path(),
+        "tasks/schema.toml",
+        "required = [\"title\"]\nfilename = \"{slug}.md\"\n\n[properties.title]\ntype = \"string\"\n",
+    );
+    let rebuilt = run(dir.path(), &["rebuild", "--no-vectors"]);
+    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    let crossed = run(
+        dir.path(),
+        &[
+            "mv",
+            "notes/again.md",
+            "tasks/from-notes.md",
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(crossed.status.success(), "{}", stderr(&crossed));
+    assert_eq!(json(&crossed)["new_type"], "tasks");
+    let moved = std::fs::read_to_string(dir.path().join("tasks/from-notes.md")).unwrap();
+    assert!(moved.contains("type: tasks"), "{moved}");
+    let typed = run(dir.path(), &["find", "--type", "tasks", "--json"]);
+    assert!(typed.status.success(), "{}", stderr(&typed));
+    assert_eq!(json(&typed)[0]["doc_path"], "tasks/from-notes.md");
 }
 
 #[test]
@@ -517,6 +619,40 @@ fn lint_reports_findings_and_fixes_single_document() {
     assert!(fixed.status.success(), "{}", stderr(&fixed));
     let fixed_source = std::fs::read_to_string(dir.path().join("notes/01-first.md")).unwrap();
     assert!(fixed_source.contains("- [ ]"), "{fixed_source}");
+}
+
+#[test]
+fn lint_fix_previews_multiple_files_and_applies_on_request() {
+    let dir = fixture();
+    write(
+        dir.path(),
+        "notes/02-second.md",
+        &SECOND.replace("Link back", "- [] second checkbox\n\nLink back"),
+    );
+    init(dir.path());
+
+    let preview = run(dir.path(), &["lint", "--fix", "--json"]);
+    assert_eq!(preview.status.code(), Some(1));
+    assert!(stderr(&preview).contains("preview only"));
+    for path in ["notes/01-first.md", "notes/02-second.md"] {
+        assert!(
+            std::fs::read_to_string(dir.path().join(path))
+                .unwrap()
+                .contains("- []"),
+            "{path} was written before --apply"
+        );
+    }
+
+    let applied = run(dir.path(), &["lint", "--fix", "--apply", "--json"]);
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    for path in ["notes/01-first.md", "notes/02-second.md"] {
+        assert!(
+            std::fs::read_to_string(dir.path().join(path))
+                .unwrap()
+                .contains("- [ ]"),
+            "{path} was not fixed"
+        );
+    }
 }
 
 #[test]
@@ -553,6 +689,30 @@ fn watch_once_runs_startup_and_maintenance() {
     let report = json(&once);
     assert_eq!(report["documents"], 2);
     assert_eq!(report["fresh"], true);
+
+    write(
+        dir.path(),
+        "notes/02-second.md",
+        &SECOND.replace("Link back", "Edited while watching"),
+    );
+    let drift = run(dir.path(), &["watch", "--once", "--json"]);
+    assert!(drift.status.success(), "{}", stderr(&drift));
+    let report = json(&drift);
+    assert_eq!(report["rebuilt"], true);
+    assert_eq!(report["fresh"], true);
+    let fresh = run(dir.path(), &["find", "Edited while watching", "--json"]);
+    assert!(fresh.status.success(), "{}", stderr(&fresh));
+}
+
+#[test]
+fn watch_exits_two_on_unrecoverable_startup_state() {
+    let dir = fixture();
+    init(dir.path());
+    write(dir.path(), "notes/schema.toml", "required = [\n");
+
+    let output = run(dir.path(), &["watch", "--once", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("unrecoverable startup inconsistency"));
 }
 
 #[test]

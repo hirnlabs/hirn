@@ -763,6 +763,7 @@ impl DataBackend {
         }
         std::fs::rename(&from_path, &to_path).map_err(|e| Error::io(&from_path, e))?;
         self.store.move_document(doc, to)?;
+        self.index.move_vectors(doc, to)?;
         self.index.delete_document(doc)?;
         if let Some(graph) = self.graph_mut_optional() {
             graph.delete_document(doc)?;

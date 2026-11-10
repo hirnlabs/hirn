@@ -980,7 +980,10 @@ fn print_doctor(report: &DoctorReport) {
 
 fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), CliError> {
     let root = root_for(cli)?;
-    let mut backend = DataBackend::open(&root)?;
+    let mut backend = DataBackend::open(&root).map_err(|error| CliError {
+        code: 2,
+        message: format!("unrecoverable startup inconsistency: {error}"),
+    })?;
     let mut summary = startup_scan(&mut backend, args, logger).map_err(|error| CliError {
         code: 2,
         message: format!("unrecoverable startup inconsistency: {}", error.message),

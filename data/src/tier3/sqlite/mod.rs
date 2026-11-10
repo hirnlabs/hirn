@@ -623,6 +623,54 @@ fn write_blocks(tx: &rusqlite::Transaction<'_>, doc: &DocPath, blocks: &[Block])
     Ok(())
 }
 
+/// Move a document's embeddings and chunk hashes to a new path.
+///
+/// The block ids travel with the CRDT state during a rename, so the hashes
+/// still describe the same chunks. Moving the rows avoids losing semantic
+/// search for the moved document until the next embedding pass.
+pub fn move_vectors(db: &mut IndexDb, from: &DocPath, to: &DocPath) -> Result<()> {
+    let mut conn = db.lock()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let vectors: Vec<(String, Vec<u8>)> = {
+        let mut stmt =
+            tx.prepare("SELECT block_id, embedding FROM vec_blocks WHERE doc_path = ?1")?;
+        let rows = stmt.query_map(params![from.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let hashes: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT block_id, hash FROM chunk_hashes WHERE doc_path = ?1")?;
+        let rows = stmt.query_map(params![from.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (block_id, embedding) in vectors {
+        tx.execute(
+            "INSERT INTO vec_blocks (doc_path, block_id, embedding) VALUES (?1, ?2, ?3)",
+            params![to.as_str(), block_id, embedding],
+        )?;
+    }
+    for (block_id, hash) in hashes {
+        tx.execute(
+            "INSERT INTO chunk_hashes (doc_path, block_id, hash) VALUES (?1, ?2, ?3)
+             ON CONFLICT (doc_path, block_id) DO UPDATE SET hash = excluded.hash",
+            params![to.as_str(), block_id, hash],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM vec_blocks WHERE doc_path = ?1",
+        params![from.as_str()],
+    )?;
+    tx.execute(
+        "DELETE FROM chunk_hashes WHERE doc_path = ?1",
+        params![from.as_str()],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Remove a document from every derived table.
 pub fn delete_document(db: &mut IndexDb, doc: &DocPath) -> Result<()> {
     let mut conn = db.lock()?;
