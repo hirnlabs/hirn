@@ -114,7 +114,11 @@ impl From<String> for DocPath {
     }
 }
 
-/// A block's stable identity: a 10-character `nanoid` assigned on insertion.
+/// A block's stable identity: a 10-character id.
+///
+/// Open documents get an id when the block is inserted. Cold Markdown parses
+/// use [`BlockId::deterministic`] instead, so the same unchanged block keeps
+/// the same id across rebuilds without a persisted Loro document.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct BlockId(String);
@@ -128,6 +132,22 @@ impl BlockId {
     /// Mint a fresh 10-character id.
     pub fn generate() -> Self {
         Self(nanoid::nanoid!(10))
+    }
+
+    /// Derive an id from block content and its occurrence in the document.
+    ///
+    /// Used only when parsing Markdown without Loro. The document path is not
+    /// part of the hash, so moving a file keeps its cold block ids; editing a
+    /// block changes its id, which is correct for a block with no CRDT history.
+    pub fn deterministic(kind: &str, text: &str, occurrence: usize) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(kind.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(text.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&(occurrence as u64).to_le_bytes());
+        let hex = hasher.finalize().to_hex().to_string();
+        Self(hex[..10].to_string())
     }
 
     /// The id as written in Loro and in `<!-- ^id -->` anchors.

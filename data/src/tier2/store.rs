@@ -1,5 +1,8 @@
 //! Persistence of Loro documents at `<project>/.hirn/docs/<path>.loro`.
 //!
+//! Only documents that are opened, subscribed or changed have state here.
+//! Bulk indexing parses Markdown without creating a snapshot.
+//!
 //! Deltas append as uniquely named files next to the snapshot. `watch`
 //! periodically folds them into a fresh snapshot. Compaction is never implicit
 //! in a mutation: two processes would otherwise race to overwrite snapshots.
@@ -109,6 +112,56 @@ impl LoroStore {
         document.remember_loaded_delta(delta_path);
         document.mark_saved();
         Ok(())
+    }
+
+    /// Create the first snapshot only if no process has created one yet.
+    ///
+    /// Two CLI processes can open the same cold document at the same time. A
+    /// hard link publishes one fully written snapshot; the loser reloads it
+    /// instead of writing an independent history.
+    pub fn create_snapshot_if_absent(
+        &self,
+        doc: &DocPath,
+        document: &LoroDocument,
+    ) -> Result<bool> {
+        use std::io::ErrorKind;
+
+        let path = self.path_for(doc);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        }
+        // Publish a fully written file with a hard link, which fails atomically
+        // if another process already created the snapshot. A direct `create_new`
+        // would expose a partially written snapshot to a concurrent reader.
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document.loro".to_string());
+        let tmp = path.with_file_name(format!(".{name}.{}.tmp", nanoid::nanoid!(8)));
+        let bytes = document.export_snapshot()?;
+        write_atomic(&tmp, &bytes)?;
+        let created = match std::fs::hard_link(&tmp, &path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::io(&path, error));
+            }
+        };
+        let _ = std::fs::remove_file(&tmp);
+        if created {
+            document.clear_loaded_deltas();
+            document.mark_saved();
+        }
+        Ok(created)
+    }
+
+    /// True when a snapshot or delta journal exists for the document.
+    ///
+    /// Bulk indexing uses this to decide whether a file already has CRDT
+    /// state. Untouched Markdown is derived directly and never gets a `.loro`.
+    pub fn has_state(&self, doc: &DocPath) -> Result<bool> {
+        Ok(self.path_for(doc).exists() || !self.delta_paths(doc)?.is_empty())
     }
 
     /// True when a document has delta files waiting to be folded.

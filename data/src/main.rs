@@ -1043,39 +1043,45 @@ fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<
                         }
                         Err(error) => logger.warn(format!("remove {path}: {error}")),
                     },
-                    (_, Some(source)) => match backend.apply_external_edit(&path, &source) {
-                        Ok(()) => {
-                            // The merge may have changed more than the editor
-                            // did; write the merged state back through the one
-                            // write path before reporting the ingest.
-                            if let Err(error) = backend.flush(&path) {
+                    (_, Some(source)) => match backend.index_external_edit(&path, &source) {
+                        Ok(used_loro) => {
+                            // A merged CRDT doc may contain more than the editor
+                            // wrote; write the one canonical Markdown back before
+                            // releasing the in-memory copy.
+                            if used_loro && let Err(error) = backend.flush(&path) {
                                 logger.warn(format!("writeback {path}: {error}"));
                             }
                             changed += 1;
                             logger.info(format!("ingested {path}"));
-                            let debug = backend.document(&path).map(|document| {
-                                let blocks = document
-                                    .snapshot()
-                                    .map(|snapshot| {
-                                        snapshot
-                                            .blocks
-                                            .iter()
-                                            .map(|block| block.id.to_string())
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default();
-                                (
-                                    document.version_vector(),
-                                    document.loaded_delta_count(),
-                                    blocks,
-                                )
-                            });
-                            logger.debug(format!(
-                                "loro change: doc={path} op=apply_external_edit delta_seq={:?} blocks={:?} vv={:?}",
-                                debug.as_ref().map(|(_, deltas, _)| *deltas),
-                                debug.as_ref().map(|(_, _, blocks)| blocks),
-                                debug.as_ref().map(|(vv, _, _)| vv),
-                            ));
+                            if used_loro {
+                                let debug = backend.document(&path).map(|document| {
+                                    let blocks = document
+                                        .snapshot()
+                                        .map(|snapshot| {
+                                            snapshot
+                                                .blocks
+                                                .iter()
+                                                .map(|block| block.id.to_string())
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    (
+                                        document.version_vector(),
+                                        document.loaded_delta_count(),
+                                        blocks,
+                                    )
+                                });
+                                logger.debug(format!(
+                                    "loro change: doc={path} op=apply_external_edit delta_seq={:?} blocks={:?} vv={:?}",
+                                    debug.as_ref().map(|(_, deltas, _)| *deltas),
+                                    debug.as_ref().map(|(_, _, blocks)| blocks),
+                                    debug.as_ref().map(|(vv, _, _)| vv),
+                                ));
+                            } else {
+                                logger.debug(format!("indexed {path} without Loro"));
+                            }
+                            // Maintenance must not accumulate open documents.
+                            backend.release(&path);
                         }
                         Err(error) => logger.warn(format!("ingest {path}: {error}")),
                     },

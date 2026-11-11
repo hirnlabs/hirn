@@ -78,9 +78,15 @@ pub fn parse_document(doc: &DocPath, source: &str) -> Result<DocumentSnapshot> {
     let body = frame.body(source.as_bytes()).unwrap_or_default();
     let (stripped_body, anchor_map) = extract_block_anchors(&String::from_utf8_lossy(body));
     let mut blocks = parse_blocks(&stripped_body);
+    let mut occurrences: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
     for (idx, block) in blocks.iter_mut().enumerate() {
+        let key = (block.kind.as_str().to_string(), block.text.clone());
+        let occurrence = *occurrences.entry(key).and_modify(|n| *n += 1).or_insert(0);
         if let Some(preserved_id) = anchor_map.get(&idx) {
             block.id = preserved_id.clone();
+        } else {
+            block.id = BlockId::deterministic(block.kind.as_str(), &block.text, occurrence);
         }
     }
     Ok(DocumentSnapshot {

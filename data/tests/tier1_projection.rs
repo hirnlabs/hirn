@@ -72,6 +72,38 @@ fn render_round_trips_through_parse() {
 }
 
 #[test]
+fn cold_parse_ids_are_deterministic_and_unique() {
+    let projection = HyaloProjection::new();
+    let doc = DocPath::new("note.md");
+    let first = projection
+        .parse(&doc, "repeat\n\nrepeat\n\nother\n")
+        .unwrap();
+    let second = projection
+        .parse(&doc, "repeat\n\nrepeat\n\nother\n")
+        .unwrap();
+
+    let first_ids: Vec<&str> = first.blocks.iter().map(|b| b.id.as_str()).collect();
+    let second_ids: Vec<&str> = second.blocks.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(first_ids, second_ids, "cold ids are stable across parses");
+    assert_eq!(first_ids.len(), 3);
+    assert_eq!(first_ids[0].len(), 10);
+    assert_ne!(
+        first_ids[0], first_ids[1],
+        "duplicate text still gets distinct ids"
+    );
+
+    let anchored = projection
+        .parse(&doc, "one\n<!-- ^keepme -->\n\ntwo\n")
+        .unwrap();
+    assert_eq!(anchored.blocks[0].id.as_str(), "keepme");
+    assert_ne!(
+        anchored.blocks[0].id.as_str(),
+        anchored.blocks[1].id.as_str(),
+        "an anchor does not affect the next block's deterministic id"
+    );
+}
+
+#[test]
 fn linked_blocks_get_html_comment_anchors() {
     let projection = HyaloProjection::new();
     let doc = DocPath::new("note.md");

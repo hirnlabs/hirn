@@ -385,6 +385,69 @@ fn open_document_writes_back_and_absorbs_external_edits() {
 }
 
 #[test]
+fn maintenance_indexes_cold_docs_without_creating_loro() {
+    let dir = fixture();
+    let doc = DocPath::new("notes/first.md");
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    let source = FIRST_NOTE.replace("vector table.", "vector table with an external marker.");
+
+    let used_loro = backend.index_external_edit(&doc, &source).unwrap();
+    assert!(!used_loro, "a cold document is indexed without Loro");
+    assert!(backend.document(&doc).is_none(), "nothing stays open");
+    assert!(
+        !dir.path().join(".hirn/docs/notes/first.md.loro").exists(),
+        "maintenance did not create a snapshot"
+    );
+    assert_eq!(
+        backend
+            .index()
+            .search_full_text("marker", 10)
+            .unwrap()
+            .len(),
+        1,
+        "the cold edit reached FTS"
+    );
+}
+
+#[test]
+fn maintenance_merges_and_releases_docs_with_crdt_state() {
+    let dir = fixture();
+    let doc = DocPath::new("notes/first.md");
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+
+    backend.load(&doc).unwrap();
+    assert!(backend.document(&doc).is_some());
+    backend.release(&doc);
+    assert!(
+        backend.document(&doc).is_none(),
+        "release drops the open doc"
+    );
+
+    let source = format!("{FIRST_NOTE}\nA line from another process.\n");
+    let used_loro = backend.index_external_edit(&doc, &source).unwrap();
+    assert!(used_loro, "persisted state merges through Loro");
+    assert!(backend.document(&doc).is_some());
+    backend.flush(&doc).unwrap();
+    let written = std::fs::read_to_string(dir.path().join("notes/first.md")).unwrap();
+    assert!(
+        written.contains("A line from another process."),
+        "watch writes the merged Markdown back"
+    );
+    backend.release(&doc);
+    assert!(backend.document(&doc).is_none(), "watch releases the doc");
+
+    let loaded = backend.load_existing(&doc).unwrap();
+    assert!(
+        loaded
+            .snapshot
+            .blocks
+            .iter()
+            .any(|block| block.text == "A line from another process."),
+        "the merged edit was persisted before release"
+    );
+}
+
+#[test]
 fn load_folds_in_edits_made_while_the_document_was_closed() {
     let dir = fixture();
     let doc = DocPath::new("notes/second.md");

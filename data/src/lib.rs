@@ -6,8 +6,9 @@
 //!
 //! - **Tier 1** (`tier1`): canonical Markdown files, parsed and rendered through
 //!   `hyalo-core`, with `schema.toml` type folders and Myers block diffing.
-//! - **Tier 2** (`tier2`): a Loro CRDT per document, the file watcher, atomic
-//!   write-back and snapshot compaction.
+//! - **Tier 2** (`tier2`): a Loro CRDT for open, subscribed or changed
+//!   documents, the file watcher, atomic write-back and snapshot compaction.
+//!   Untouched Markdown is parsed directly into Tier 3.
 //! - **Tier 3** (`tier3`): fully derived, recomputable indices — SQLite
 //!   (`index.db`) for typed views, FTS5 and `sqlite-vec`, Grafeo
 //!   (`graph.grafeo`) for links.

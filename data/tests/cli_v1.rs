@@ -150,6 +150,25 @@ fn bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out
 }
 
+fn loro_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "loro") {
+                out.push(path);
+            }
+        }
+    }
+    walk(&dir.join(".hirn"), &mut out);
+    out
+}
+
 #[test]
 fn init_is_byte_preserving_and_doctor_is_healthy() {
     let dir = fixture();
@@ -157,6 +176,10 @@ fn init_is_byte_preserving_and_doctor_is_healthy() {
     init(dir.path());
     assert_eq!(before, bytes(dir.path()), "init rewrote Markdown");
     assert!(dir.path().join(".hirn").is_dir());
+    assert!(
+        loro_files(dir.path()).is_empty(),
+        "init created Loro state for cold documents"
+    );
 
     let doctor = run(dir.path(), &["doctor", "--json"]);
     assert!(
@@ -700,6 +723,10 @@ fn watch_once_runs_startup_and_maintenance() {
     let report = json(&drift);
     assert_eq!(report["rebuilt"], true);
     assert_eq!(report["fresh"], true);
+    assert!(
+        loro_files(dir.path()).is_empty(),
+        "watch created Loro state for a cold document"
+    );
     let fresh = run(dir.path(), &["find", "Edited while watching", "--json"]);
     assert!(fresh.status.success(), "{}", stderr(&fresh));
 }

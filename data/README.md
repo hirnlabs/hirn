@@ -5,9 +5,9 @@ The persistence layer for Hirn: canonical Markdown files, a Loro CRDT overlay, a
 ## The Storage Hierarchy
 
 - **Tier 1 — Canonical Storage**: the source of truth. Notes, tasks and documents are CommonMark + GFM files with YAML frontmatter, on disk, readable by any editor. Type folders (a directory with a `schema.toml`) declare frontmatter schemas; `hyalo-core` parses and validates them.
-- **Tier 2 — Collaboration Layer (Loro)**: one Loro CRDT document per Markdown file, persisted at `<project>/.hirn/docs/<rel-path>.loro`. Loro is authoritative while a document is open; the `.md` file is authoritative at rest. Loading a document replays the snapshot plus any `.loro.<n>.delta` files, folding in Markdown edits made while it was closed. Every save appends a uniquely named delta; `watch` periodically folds deltas into a fresh snapshot. Compaction is maintenance, never an implicit side effect of a mutation, so concurrent writers cannot overwrite each other's snapshot. Writes patch only the changed lines in place and fall back to an atomic temp-file replace. External edits are diffed block-by-block against the last projection and ingested as CRDT operations, so concurrent edits merge instead of being lost.
+- **Tier 2 — Collaboration Layer (Loro)**: one Loro CRDT document per *open, subscribed or previously changed* Markdown file, persisted at `<project>/.hirn/docs/<rel-path>.loro`. Untouched files have no Loro state at rest: `init`, `rebuild` and `watch` parse cold Markdown directly into Tier 3. Loro is authoritative while a document is open; the `.md` file is authoritative at rest. Loading a document replays the snapshot plus any `.loro.<n>.delta` files, folding in Markdown edits made while it was closed. Every save appends a uniquely named delta; `watch` periodically folds deltas into a fresh snapshot. Compaction is maintenance, never an implicit side effect of a mutation, so concurrent writers cannot overwrite each other's snapshot. Writes patch only the changed lines in place and fall back to an atomic temp-file replace. External edits are diffed block-by-block against the last projection and ingested as CRDT operations, so concurrent edits merge instead of being lost. A cold file that two processes open at once publishes one fully written snapshot with an atomic hard link, so the second process merges against that base rather than creating an independent history.
 - **Tier 3 — Queryable Indices**: entirely derived and recomputable. There are no app-authored tables and no migrations; SQL is read-only. Two stores:
-  - `<project>/.hirn/index.db` (SQLite): `documents` and `properties` for frontmatter, generated `type_<name>` views with a partial index on `properties` for every declared property, `blocks_fts` (FTS5, BM25) for full-text, and `vec_blocks` (`sqlite-vec`, 384 dimensions) for semantic search. `document_files` records each file's `mtime_ns`, size and `blake3` hash so stale indices are detected; `index_meta` records the schema hash. All stores share one connection: `IndexDb` is `Clone`, clones share that connection, and the vector tier takes `SqliteVectorIndex::open(backend.index().clone())` rather than opening a second handle.
+  - `<project>/.hirn/index.db` (SQLite): `documents` and `properties` for frontmatter, generated `type_<name>` views with a partial index on `properties` for every declared property, `blocks` as the single copy of block text, contentless `blocks_fts` (FTS5, BM25) joined back by `blocks.id`, and `vec_blocks` (`sqlite-vec`, 384 dimensions) for semantic search. Cold parses derive a stable 10-character block id from kind, text and occurrence; anchored blocks keep their `<!-- ^id -->`. `document_files` records each file's `mtime_ns`, size and `blake3` hash so stale indices are detected; `index_meta` records the schema hash. All stores share one connection: `IndexDb` is `Clone`, clones share that connection, and the vector tier takes `SqliteVectorIndex::open(backend.index().clone())` rather than opening a second handle.
   - `<project>/.hirn/graph.grafeo` (Grafeo): `:Document` and `:Block` nodes, `:LINKS_TO` edges from `[[wikilinks]]`, typed edges from frontmatter references, and ghost nodes for unresolved link targets.
 
 ## Write Path
@@ -22,7 +22,7 @@ The `hirn-data` CLI is a thin clap adapter over public crate APIs (`hirn_data::a
 <project>/
   <type-folder>/schema.toml      type definition and frontmatter rules
   <type-folder>/*.md             Tier 1 canonical Markdown
-  .hirn/docs/<path>.loro         Tier 2 CRDT snapshots (plus transient .delta files)
+  .hirn/docs/<path>.loro         Tier 2 CRDT state for changed/open docs (optional)
   .hirn/index.db                 Tier 3 SQLite: views, FTS5, vectors
   .hirn/graph.grafeo             Tier 3 Grafeo graph
 ~/.hirn/models/                  shared embedding model cache
@@ -59,9 +59,9 @@ hirn-data watch
 | `mv <from> <to>` | Move one file and rewrite inbound wikilinks, Markdown links and frontmatter link properties. |
 | `lint [paths...] [--type T] [--rule R] [--fix]` | Schema, mdbook-lint and HYALO rules. Findings exit 1; fixes go through the CRDT. |
 | `summary` | Counts, types, properties, tags, tasks, links, orphans, dead-ends, status distribution, recent files and freshness. |
-| `rebuild [--no-vectors]` | Re-derive all indices from Markdown. Existing embeddings are kept by `blake3` chunk hash. |
+| `rebuild [--no-vectors]` | Re-derive all indices from Markdown. Cold files are parsed without Loro. Existing embeddings are kept by `blake3` chunk hash; a one-time migration from the old block schema drops them and the next rebuild re-embeds. |
 | `doctor` | Freshness, orphaned `.loro`/deltas, stale temp files, vector coverage and schema errors. Exit 1 when unhealthy. |
-| `watch [--once] [--rebuild\|--no-rebuild] [--debounce MS] [--flush-interval MS] [--maintenance-interval SECS]` | Maintenance only: ingest external edits, flush, compact deltas, checkpoint WAL and embed pending chunks. |
+| `watch [--once] [--rebuild\|--no-rebuild] [--debounce MS] [--flush-interval MS] [--maintenance-interval SECS]` | Maintenance only: index external edits, flush changed docs, compact deltas, checkpoint WAL and embed pending chunks. Cold files are indexed without Loro; a doc with existing CRDT state is merged and then released. |
 
 `find`, `query` and `summary` refuse a missing or stale index and print the
 `rebuild` hint. `read` and `cat` do not need an index.
@@ -104,6 +104,12 @@ That is dominated by the file write and the Loro save, not by derivation.
 numbers. The 500 ms write-back cadence (`tier2::flush_interval`) is what turns
 a burst of mutations into one write; the backend exposes the interval and lets
 the host run the timer, so `flush` stays synchronous and testable.
+
+On a fresh synthetic 100-note vault (36 KB Markdown), `hirn-data init` produces
+400 KB under `.hirn`: 280 KB `index.db`, 120 KB `graph.grafeo`, and zero
+`.loro` files. The same bulk import previously created one snapshot per note.
+Text is stored once in `blocks`; contentless FTS keeps only tokens, and the old
+`blocks_fts_map` rowid table is gone.
 
 ## Building
 

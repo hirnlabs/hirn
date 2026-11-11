@@ -56,9 +56,10 @@ Two problems made the old design unsafe:
   `blake3` chunk hash still matches, and only clears text-derived rows.
 - Multi-file mutations preview and require a TTY confirmation or `--apply`.
   Non-interactive runs without it exit 1.
-- `watch` is maintenance only. It ingests external edits through the CRDT,
-  flushes, writes back Markdown, updates indices, compacts deltas, checkpoints
-  WAL and embeds pending chunks. It is not a network host.
+- `watch` is maintenance only. It indexes external edits: a document with
+  existing CRDT state is merged, flushed and released; a cold document is parsed
+  directly. It updates indices, compacts deltas, checkpoints WAL and embeds
+  pending chunks. It is not a network host.
 
 ## Alternatives considered
 

@@ -226,10 +226,28 @@ impl DataBackend {
             };
             let loaded = self.store.load(doc)?;
             let has_state = loaded.raw().len_ops() > 0;
-            let document = match (has_state, source.as_deref()) {
+            let (document, needs_save) = match (has_state, source.as_deref()) {
                 (false, Some(source)) => {
                     let snapshot = self.projection.parse(doc, source)?;
-                    LoroDocument::from_snapshot(&snapshot)?
+                    let parsed = LoroDocument::from_snapshot(&snapshot)?;
+                    if self.store.create_snapshot_if_absent(doc, &parsed)? {
+                        (parsed, false)
+                    } else {
+                        // Another process won the first-open race. Adopt the
+                        // shared base instead of writing an independent
+                        // history, then fold this file in if it differs.
+                        let existing = self.store.load(doc)?;
+                        let current = existing.snapshot()?;
+                        if !snapshots_agree(&current, &snapshot) {
+                            crate::tier2::writeback::apply_external_edit(
+                                &existing,
+                                &self.projection,
+                                doc,
+                                source,
+                            )?;
+                        }
+                        (existing, true)
+                    }
                 }
                 (false, None) => return Err(Error::NotFound(doc.to_string())),
                 (true, Some(source)) => {
@@ -246,13 +264,15 @@ impl DataBackend {
                             source,
                         )?;
                     }
-                    loaded
+                    (loaded, true)
                 }
                 // The Loro state survives a lost file; the next flush restores
                 // the Markdown.
-                (true, None) => loaded,
+                (true, None) => (loaded, true),
             };
-            self.store.save(doc, &document)?;
+            if needs_save {
+                self.store.save(doc, &document)?;
+            }
             if let Some(source) = source {
                 self.projected.insert(doc.clone(), source);
             }
@@ -269,6 +289,53 @@ impl DataBackend {
             type_name,
             snapshot,
         })
+    }
+
+    /// Derive one cold Markdown file without opening or creating Loro state.
+    ///
+    /// This is the bulk path for `init`, `rebuild` and `watch`: Tier 1 is
+    /// authoritative at rest, so an untouched document does not need a CRDT
+    /// snapshot just to be indexed.
+    pub(crate) fn index_from_disk(&mut self, doc: &DocPath) -> Result<()> {
+        let path = doc.to_fs_path(&self.root);
+        if !path.exists() {
+            return Err(Error::NotFound(doc.to_string()));
+        }
+        let source = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+        self.index_source(doc, &source)
+    }
+
+    fn index_source(&mut self, doc: &DocPath, source: &str) -> Result<()> {
+        let snapshot = self.projection.parse(doc, source)?;
+        let type_name = self.resolve_type(doc, &snapshot);
+        self.derive(doc, type_name.as_ref(), &snapshot)
+    }
+
+    /// Apply an external Markdown edit for maintenance.
+    ///
+    /// A document that already has CRDT state is merged through Loro so an
+    /// offline/open session keeps its operations. A cold document is just
+    /// re-parsed and indexed; no `.loro` is minted by maintenance.
+    ///
+    /// Returns `true` when Loro was used. The caller owns the result and should
+    /// call [`Self::release`] after logging or inspecting the doc.
+    pub fn index_external_edit(&mut self, doc: &DocPath, source: &str) -> Result<bool> {
+        if self.open.contains_key(doc) || self.store.has_state(doc)? {
+            self.apply_external_edit(doc, source)?;
+            Ok(true)
+        } else {
+            self.index_source(doc, source)?;
+            Ok(false)
+        }
+    }
+
+    /// Drop an in-memory document without writing it back.
+    ///
+    /// Callers use this after a path that already persisted its state, such as
+    /// [`Self::apply_external_edit`], or when discarding a read-only load.
+    pub fn release(&mut self, doc: &DocPath) {
+        self.open.remove(doc);
+        self.projected.remove(doc);
     }
 
     /// Write the Markdown file for an open document and re-derive its indices.
@@ -532,12 +599,15 @@ impl DataBackend {
                 .map_err(|e| Error::Invalid(e.to_string()))?;
             let doc = DocPath::new(relative);
             live.insert(doc.as_str().to_string());
-            // `load` preserves existing CRDT state and folds in a file edited
-            // while the document was closed. It also records the file
-            // fingerprint for the freshness check.
-            self.load(&doc)?;
-            self.open.remove(&doc);
-            self.projected.remove(&doc);
+            // Only documents that already have CRDT state are opened. A cold
+            // file is parsed straight into Tier 3, so `init`/`rebuild` no
+            // longer create a `.loro` for every note.
+            if self.store.has_state(&doc)? {
+                self.load(&doc)?;
+                self.release(&doc);
+            } else {
+                self.index_from_disk(&doc)?;
+            }
             count += 1;
         }
 
@@ -699,10 +769,19 @@ impl DataBackend {
             self.snapshot_of(doc)?
         } else {
             let loaded = self.store.load(doc)?;
-            if loaded.raw().len_ops() == 0 {
-                return Err(Error::NotFound(doc.to_string()));
+            if loaded.raw().len_ops() > 0 {
+                loaded.snapshot()?
+            } else {
+                // Cold documents have no CRDT state by default. Read paths
+                // still need their snapshot; use the deterministic parser and
+                // do not create a `.loro` as a side effect.
+                let path = doc.to_fs_path(&self.root);
+                if !path.exists() {
+                    return Err(Error::NotFound(doc.to_string()));
+                }
+                let source = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+                self.projection.parse(doc, &source)?
             }
-            loaded.snapshot()?
         };
         Ok(LoadedDocument {
             path: doc.clone(),

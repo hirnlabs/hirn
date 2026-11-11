@@ -239,7 +239,7 @@ fn links_come_from_body_and_frontmatter() {
 }
 
 #[test]
-fn fts_rowid_map_tracks_replacements_and_deletes() {
+fn fts_rows_follow_block_replacements_and_deletes() {
     let mut db = IndexDb::open_in_memory().unwrap();
     db.upsert_document(&note(), Some(&notes_type()), &frontmatter())
         .unwrap();
@@ -250,25 +250,23 @@ fn fts_rowid_map_tracks_replacements_and_deletes() {
     db.replace_blocks(&note(), &blocks).unwrap();
 
     let rows = db
-        .query_sql("SELECT count(*) AS n FROM blocks_fts_map")
+        .query_sql("SELECT count(*) AS n FROM blocks_fts")
         .unwrap();
     assert_eq!(rows[0]["n"], 2);
 
-    // Replacing with fewer blocks drops the stale rowid mapping, and the FTS
-    // row with it, even though `doc_path` is UNINDEXED there.
+    // Replacing with fewer blocks drops the stale FTS row through the indexed
+    // `blocks.id` key, then removes the block row itself.
     db.replace_blocks(&note(), &blocks[..1]).unwrap();
-    let rows = db
-        .query_sql("SELECT count(*) AS n FROM blocks_fts_map")
-        .unwrap();
+    let rows = db.query_sql("SELECT count(*) AS n FROM blocks").unwrap();
     assert_eq!(rows[0]["n"], 1);
     let rows = db
         .query_sql("SELECT count(*) AS n FROM blocks_fts")
         .unwrap();
-    assert_eq!(rows[0]["n"], 1, "the stale FTS row goes with its map row");
+    assert_eq!(rows[0]["n"], 1, "the stale FTS row goes with its block row");
     assert!(db.search_full_text("delta", 10).unwrap().is_empty());
 
     db.delete_document(&note()).unwrap();
-    for table in ["blocks_fts_map", "blocks_fts", "blocks"] {
+    for table in ["blocks_fts", "blocks"] {
         let rows = db
             .query_sql(&format!("SELECT count(*) AS n FROM {table}"))
             .unwrap();
@@ -358,6 +356,61 @@ fn upsert_document_leaves_blocks_and_fts_untouched() {
         .unwrap();
     assert_eq!(rows[0]["n"], 1, "a frontmatter upsert leaves FTS alone");
     assert_eq!(db.search_full_text("body", 5).unwrap().len(), 1);
+}
+
+#[test]
+fn legacy_block_schema_is_dropped_and_rebuilt_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let hirn = dir.path().join(".hirn");
+    std::fs::create_dir_all(&hirn).unwrap();
+    let conn = rusqlite::Connection::open(hirn.join("index.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE blocks (
+            doc_path TEXT NOT NULL,
+            block_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            PRIMARY KEY (doc_path, block_id)
+         ) WITHOUT ROWID;
+         CREATE VIRTUAL TABLE blocks_fts USING fts5(
+            doc_path UNINDEXED,
+            block_id UNINDEXED,
+            text,
+            tokenize = 'unicode61'
+         );
+         CREATE TABLE blocks_fts_map (
+            doc_path TEXT NOT NULL,
+            block_id TEXT NOT NULL,
+            rowid INTEGER NOT NULL,
+            PRIMARY KEY (doc_path, block_id)
+         ) WITHOUT ROWID;
+         CREATE TABLE documents (doc_path TEXT PRIMARY KEY, type_name TEXT, title TEXT, updated_at INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE properties (doc_path TEXT NOT NULL, key TEXT NOT NULL, value TEXT, type TEXT NOT NULL, PRIMARY KEY (doc_path, key)) WITHOUT ROWID;
+         CREATE TABLE document_files (doc_path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL);
+         CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO blocks VALUES ('notes/one.md', 'oldid', 'paragraph', 0, 'old text');
+         INSERT INTO document_files VALUES ('notes/one.md', 1, 1, 'oldhash');
+         INSERT INTO index_meta VALUES ('schema_hash', 'old');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut db = IndexDb::open(dir.path()).unwrap();
+    let rows = db.query_sql("SELECT count(*) AS n FROM blocks").unwrap();
+    assert_eq!(rows[0]["n"], 0, "legacy blocks were dropped");
+    let rows = db
+        .query_sql("SELECT count(*) AS n FROM document_files")
+        .unwrap();
+    assert_eq!(rows[0]["n"], 0, "freshness was invalidated");
+
+    let blocks = vec![Block::new(
+        BlockId::new("newid"),
+        BlockKind::Paragraph,
+        "new text",
+    )];
+    db.replace_blocks(&note(), &blocks).unwrap();
+    assert_eq!(db.search_full_text("new", 5).unwrap().len(), 1);
 }
 
 #[test]

@@ -72,6 +72,7 @@ fn init(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "synchronous", "NORMAL")
         .or_else(|_| Ok::<(), rusqlite::Error>(()))
         .ok();
+    migrate_legacy_blocks(conn)?;
     conn.execute_batch(
         r"
         CREATE TABLE IF NOT EXISTS documents (
@@ -92,30 +93,23 @@ fn init(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS properties_key_value ON properties (key, value);
 
         CREATE TABLE IF NOT EXISTS blocks (
+            id       INTEGER PRIMARY KEY,
             doc_path TEXT NOT NULL,
             block_id TEXT NOT NULL,
             kind     TEXT NOT NULL,
             position INTEGER NOT NULL,
             text     TEXT NOT NULL,
-            PRIMARY KEY (doc_path, block_id)
-        ) WITHOUT ROWID;
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
-            doc_path UNINDEXED,
-            block_id UNINDEXED,
-            text,
-            tokenize = 'unicode61'
+            UNIQUE (doc_path, block_id)
         );
 
-        -- `blocks_fts.doc_path` is UNINDEXED, so deleting by it scans the
-        -- whole FTS table. This normal table maps a document's blocks to their
-        -- FTS rowids and gives that lookup a real index.
-        CREATE TABLE IF NOT EXISTS blocks_fts_map (
-            doc_path TEXT NOT NULL,
-            block_id TEXT NOT NULL,
-            rowid    INTEGER NOT NULL,
-            PRIMARY KEY (doc_path, block_id)
-        ) WITHOUT ROWID;
+        -- Contentless FTS: token data only. The original text lives once, in
+        -- `blocks`, and is joined back by rowid.
+        CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
+            text,
+            content = '',
+            contentless_delete = 1,
+            tokenize = 'unicode61'
+        );
 
         CREATE TABLE IF NOT EXISTS chunk_hashes (
             doc_path TEXT NOT NULL,
@@ -145,6 +139,51 @@ fn init(conn: &Connection) -> Result<()> {
             embedding float[384] distance_metric=cosine
         );
         ",
+    )?;
+    Ok(())
+}
+
+/// Drop the pre-rowid `blocks` schema.
+///
+/// Block ids used to be the primary key, so the index stored a second copy of
+/// the text in a normal FTS5 content table and a separate rowid map. The new
+/// schema keys FTS by `blocks.id` and keeps the block id only as a unique
+/// attribute. Vectors and hashes are dropped because their keys were the old
+/// cold-parse ids; the next rebuild re-embeds them.
+fn migrate_legacy_blocks(conn: &Connection) -> Result<()> {
+    let has_blocks: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blocks')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_blocks {
+        return Ok(());
+    }
+    let mut has_id = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(blocks)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "id" {
+                has_id = true;
+                break;
+            }
+        }
+    }
+    if has_id {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS blocks_fts;
+         DROP TABLE IF EXISTS blocks_fts_map;
+         DROP TABLE IF EXISTS blocks;
+         DROP TABLE IF EXISTS chunk_hashes;
+         DROP TABLE IF EXISTS vec_blocks;
+         DELETE FROM document_files;
+         DELETE FROM documents;
+         DELETE FROM properties;
+         DELETE FROM index_meta;",
     )?;
     Ok(())
 }
@@ -576,19 +615,11 @@ fn write_blocks(tx: &rusqlite::Transaction<'_>, doc: &DocPath, blocks: &[Block])
             )));
         }
     }
-    // Look the old rowids up in the indexed map. FTS5 cannot index its
-    // `UNINDEXED` `doc_path`, so querying `blocks_fts` directly would scan the
-    // whole vault's FTS table on every write.
-    let stale_rowids: Vec<i64> = {
-        let mut stmt = tx.prepare("SELECT rowid FROM blocks_fts_map WHERE doc_path = ?1")?;
-        let rows = stmt.query_map(params![doc.as_str()], |row| row.get(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()?
-    };
-    for rowid in stale_rowids {
-        tx.execute("DELETE FROM blocks_fts WHERE rowid = ?1", params![rowid])?;
-    }
+    // `blocks_fts` is contentless and keyed by the `blocks` rowid, so removing
+    // one document is a real indexed delete rather than a table scan.
     tx.execute(
-        "DELETE FROM blocks_fts_map WHERE doc_path = ?1",
+        "DELETE FROM blocks_fts
+         WHERE rowid IN (SELECT id FROM blocks WHERE doc_path = ?1)",
         params![doc.as_str()],
     )?;
     tx.execute(
@@ -600,11 +631,7 @@ fn write_blocks(tx: &rusqlite::Transaction<'_>, doc: &DocPath, blocks: &[Block])
             "INSERT INTO blocks (doc_path, block_id, kind, position, text)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        let mut fts_stmt =
-            tx.prepare("INSERT INTO blocks_fts (doc_path, block_id, text) VALUES (?1, ?2, ?3)")?;
-        let mut map_stmt = tx.prepare(
-            "INSERT INTO blocks_fts_map (doc_path, block_id, rowid) VALUES (?1, ?2, ?3)",
-        )?;
+        let mut fts_stmt = tx.prepare("INSERT INTO blocks_fts (rowid, text) VALUES (?1, ?2)")?;
         for (position, block) in blocks.iter().enumerate() {
             block_stmt.execute(params![
                 doc.as_str(),
@@ -614,9 +641,8 @@ fn write_blocks(tx: &rusqlite::Transaction<'_>, doc: &DocPath, blocks: &[Block])
                 block.text
             ])?;
             if !block.text.trim().is_empty() {
-                fts_stmt.execute(params![doc.as_str(), block.id.as_str(), block.text])?;
                 let rowid = tx.last_insert_rowid();
-                map_stmt.execute(params![doc.as_str(), block.id.as_str(), rowid])?;
+                fts_stmt.execute(params![rowid, block.text])?;
             }
         }
     }
@@ -675,16 +701,12 @@ pub fn move_vectors(db: &mut IndexDb, from: &DocPath, to: &DocPath) -> Result<()
 pub fn delete_document(db: &mut IndexDb, doc: &DocPath) -> Result<()> {
     let mut conn = db.lock()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let stale_rowids: Vec<i64> = {
-        let mut stmt = tx.prepare("SELECT rowid FROM blocks_fts_map WHERE doc_path = ?1")?;
-        let rows = stmt.query_map(params![doc.as_str()], |row| row.get(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()?
-    };
-    for rowid in stale_rowids {
-        tx.execute("DELETE FROM blocks_fts WHERE rowid = ?1", params![rowid])?;
-    }
+    tx.execute(
+        "DELETE FROM blocks_fts
+         WHERE rowid IN (SELECT id FROM blocks WHERE doc_path = ?1)",
+        params![doc.as_str()],
+    )?;
     for table in [
-        "blocks_fts_map",
         "documents",
         "properties",
         "blocks",
@@ -707,7 +729,6 @@ pub fn clear(db: &mut IndexDb) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "DELETE FROM blocks_fts;
-         DELETE FROM blocks_fts_map;
          DELETE FROM blocks;
          DELETE FROM properties;
          DELETE FROM documents;
@@ -730,7 +751,6 @@ pub fn clear_derived(db: &mut IndexDb) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "DELETE FROM blocks_fts;
-         DELETE FROM blocks_fts_map;
          DELETE FROM blocks;
          DELETE FROM properties;
          DELETE FROM documents;
@@ -898,8 +918,9 @@ fn json_to_sql_value(value: &serde_json::Value) -> rusqlite::types::Value {
 pub fn search_full_text(db: &IndexDb, query: &str, limit: usize) -> Result<Vec<FullTextHit>> {
     let conn = db.lock()?;
     let mut stmt = conn.prepare(
-        "SELECT doc_path, block_id, text, bm25(blocks_fts) AS score
+        "SELECT b.doc_path, b.block_id, b.text, bm25(blocks_fts) AS score
          FROM blocks_fts
+         JOIN blocks b ON b.id = blocks_fts.rowid
          WHERE blocks_fts MATCH ?1
          ORDER BY score
          LIMIT ?2",

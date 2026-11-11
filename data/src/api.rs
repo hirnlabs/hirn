@@ -579,11 +579,17 @@ impl DataBackend {
         }
     }
 
-    /// Import one Markdown file into Tier 2 and Tier 3 without rewriting it.
+    /// Import one Markdown file into Tier 3 without rewriting it.
+    ///
+    /// A file with existing CRDT state is loaded so the state and any closed
+    /// file edits are preserved. A cold file is parsed and indexed directly.
     pub fn import_document(&mut self, doc: &DocPath) -> Result<()> {
-        self.load(doc)?;
-        self.open.remove(doc);
-        self.projected.remove(doc);
+        if self.store.has_state(doc)? {
+            self.load(doc)?;
+            self.release(doc);
+        } else {
+            self.index_from_disk(doc)?;
+        }
         Ok(())
     }
 
