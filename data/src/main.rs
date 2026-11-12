@@ -257,6 +257,13 @@ struct WatchArgs {
     /// Idle maintenance interval in seconds.
     #[arg(long, default_value_t = 60)]
     maintenance_interval: u64,
+    /// Open changed documents through Loro and report CRDT changes.
+    ///
+    /// Debug-only: this keeps edited documents open and mints `.loro` state
+    /// for them. The desktop/mobile live session uses the same backend path,
+    /// but with an explicit subscription set instead of every edited file.
+    #[arg(long)]
+    live: bool,
 }
 
 #[derive(Debug)]
@@ -1043,48 +1050,60 @@ fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<
                         }
                         Err(error) => logger.warn(format!("remove {path}: {error}")),
                     },
-                    (_, Some(source)) => match backend.index_external_edit(&path, &source) {
-                        Ok(used_loro) => {
-                            // A merged CRDT doc may contain more than the editor
-                            // wrote; write the one canonical Markdown back before
-                            // releasing the in-memory copy.
-                            if used_loro && let Err(error) = backend.flush(&path) {
-                                logger.warn(format!("writeback {path}: {error}"));
+                    (_, Some(source)) => {
+                        let result = if args.live {
+                            // Debug path: behave like a live session and keep the
+                            // document open so later edits and remote updates merge
+                            // through the same Loro state.
+                            backend.apply_external_edit(&path, &source).map(|()| true)
+                        } else {
+                            backend.index_external_edit(&path, &source)
+                        };
+                        match result {
+                            Ok(used_loro) => {
+                                // A merged CRDT doc may contain more than the editor
+                                // wrote; write the one canonical Markdown back before
+                                // releasing the in-memory copy.
+                                if used_loro && let Err(error) = backend.flush(&path) {
+                                    logger.warn(format!("writeback {path}: {error}"));
+                                }
+                                changed += 1;
+                                logger.info(format!("ingested {path}"));
+                                if used_loro {
+                                    let debug = backend.document(&path).map(|document| {
+                                        let blocks = document
+                                            .snapshot()
+                                            .map(|snapshot| {
+                                                snapshot
+                                                    .blocks
+                                                    .iter()
+                                                    .map(|block| block.id.to_string())
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .unwrap_or_default();
+                                        (
+                                            document.version_vector(),
+                                            document.loaded_delta_count(),
+                                            blocks,
+                                        )
+                                    });
+                                    logger.debug(format!(
+                                        "loro change: doc={path} op=apply_external_edit delta_seq={:?} blocks={:?} vv={:?}",
+                                        debug.as_ref().map(|(_, deltas, _)| *deltas),
+                                        debug.as_ref().map(|(_, _, blocks)| blocks),
+                                        debug.as_ref().map(|(vv, _, _)| vv),
+                                    ));
+                                } else {
+                                    logger.debug(format!("indexed {path} without Loro"));
+                                }
+                                if !args.live {
+                                    // Maintenance must not accumulate open documents.
+                                    backend.release(&path);
+                                }
                             }
-                            changed += 1;
-                            logger.info(format!("ingested {path}"));
-                            if used_loro {
-                                let debug = backend.document(&path).map(|document| {
-                                    let blocks = document
-                                        .snapshot()
-                                        .map(|snapshot| {
-                                            snapshot
-                                                .blocks
-                                                .iter()
-                                                .map(|block| block.id.to_string())
-                                                .collect::<Vec<_>>()
-                                        })
-                                        .unwrap_or_default();
-                                    (
-                                        document.version_vector(),
-                                        document.loaded_delta_count(),
-                                        blocks,
-                                    )
-                                });
-                                logger.debug(format!(
-                                    "loro change: doc={path} op=apply_external_edit delta_seq={:?} blocks={:?} vv={:?}",
-                                    debug.as_ref().map(|(_, deltas, _)| *deltas),
-                                    debug.as_ref().map(|(_, _, blocks)| blocks),
-                                    debug.as_ref().map(|(vv, _, _)| vv),
-                                ));
-                            } else {
-                                logger.debug(format!("indexed {path} without Loro"));
-                            }
-                            // Maintenance must not accumulate open documents.
-                            backend.release(&path);
+                            Err(error) => logger.warn(format!("ingest {path}: {error}")),
                         }
-                        Err(error) => logger.warn(format!("ingest {path}: {error}")),
-                    },
+                    }
                     (_, None) => logger.warn(format!("could not read {path}")),
                 }
             }

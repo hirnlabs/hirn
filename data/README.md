@@ -61,7 +61,15 @@ hirn-data watch
 | `summary` | Counts, types, properties, tags, tasks, links, orphans, dead-ends, status distribution, recent files and freshness. |
 | `rebuild [--no-vectors]` | Re-derive all indices from Markdown. Cold files are parsed without Loro. Existing embeddings are kept by `blake3` chunk hash; a one-time migration from the old block schema drops them and the next rebuild re-embeds. |
 | `doctor` | Freshness, orphaned `.loro`/deltas, stale temp files, vector coverage and schema errors. Exit 1 when unhealthy. |
-| `watch [--once] [--rebuild\|--no-rebuild] [--debounce MS] [--flush-interval MS] [--maintenance-interval SECS]` | Maintenance only: index external edits, flush changed docs, compact deltas, checkpoint WAL and embed pending chunks. Cold files are indexed without Loro; a doc with existing CRDT state is merged and then released. |
+| `watch [--once] [--rebuild\|--no-rebuild] [--debounce MS] [--flush-interval MS] [--maintenance-interval SECS] [--live]` | Maintenance only: index external edits, flush changed docs, compact deltas, checkpoint WAL and embed pending chunks. Cold files are indexed without Loro; a doc with existing CRDT state is merged and then released. `--live` is a debug mode that opens changed docs through Loro and keeps them open. |
+
+`watch` is not the live collaboration path. Desktop and mobile should keep a
+subscription set of documents that are open or may be edited offline: load
+those through Loro, apply filesystem edits with `apply_external_edit`, import
+network updates with `apply_updates`, and release them only on unsubscribe.
+Files outside that set stay cold: index them and emit a lightweight change,
+with no `.loro`. The CLI `--live` flag is a debugging shortcut that treats every
+changed file as subscribed; it is not the production policy.
 
 `find`, `query` and `summary` refuse a missing or stale index and print the
 `rebuild` hint. `read` and `cat` do not need an index.
@@ -72,8 +80,9 @@ non-interactive run without it exits 1. Exit codes are `0` success, `1` user
 error / findings / unapplied preview, and `2` internal or consistency failure.
 
 Logs go to stderr. `DEBUG` records one line per Loro change with doc path,
-operation, block ids, version vector and delta sequence; `INFO` records file
-adds/moves, count changes, rebuilds and flushes. Output is text or `--json`;
+operation, block ids, version vector and delta sequence; cold maintenance edits
+log `indexed <path> without Loro` instead. `INFO` records file adds/moves,
+count changes, rebuilds and flushes. Output is text or `--json`;
 JSON logs are deferred to a later version. Network sync is explicitly out of
 scope for v1: there is no sync log or outbox. `rpc::RpcServer` exposes it as JSON-RPC 2.0 over any transport (Tauri IPC, Flutter channels, WebSockets):
 
