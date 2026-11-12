@@ -37,6 +37,31 @@ fn external_markdown_edits_are_reported() {
 }
 
 #[test]
+fn relative_root_still_reports_markdown_edits() {
+    let cwd = std::env::current_dir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("hirn-watch-rel-")
+        .tempdir_in(&cwd)
+        .unwrap();
+    let relative = dir.path().strip_prefix(&cwd).unwrap().to_path_buf();
+    assert!(!relative.is_absolute(), "the test must use a relative root");
+
+    let (sender, receiver) = mpsc::channel();
+    let watcher = Watcher::start(&relative, move |event: FileEvent| {
+        let _ = sender.send(event);
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    write_file(&dir.path().join("note.md"), "# relative root\n");
+
+    let event = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a relative watch root still reports events");
+    assert_eq!(event.path.as_str(), "note.md");
+    drop(watcher);
+}
+
+#[test]
 fn non_markdown_and_hidden_paths_are_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let (sender, receiver) = mpsc::channel();

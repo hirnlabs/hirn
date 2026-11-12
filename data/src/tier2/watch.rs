@@ -102,7 +102,15 @@ impl Watcher {
         debounce: Duration,
         on_event: impl Fn(FileEvent) + Send + 'static,
     ) -> Result<Self> {
-        let root = root.as_ref().to_path_buf();
+        // `notify` reports absolute paths on Windows even when it was given a
+        // relative watch root. Resolve the root first so `strip_prefix` matches
+        // and a relative `--project` does not silently drop every event.
+        let root = std::path::absolute(root.as_ref()).map_err(|e| {
+            Error::Invalid(format!(
+                "cannot resolve watcher root {}: {e}",
+                root.as_ref().display()
+            ))
+        })?;
         let base = root.clone();
         let (sender, receiver) = std::sync::mpsc::channel::<(PathBuf, FileEventKind)>();
         let mut inner = notify::recommended_watcher(move |result: notify::Result<Event>| {
