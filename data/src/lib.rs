@@ -17,9 +17,11 @@
 //!
 //! The trait seams live at the crate root: [`MarkdownProjection`] between
 //! Tier 1 and Tier 2, [`VectorIndex`] for retrieval. Only `backend` imports all
-//! three tiers. Tier 1 owns the shared schema-folder and link types; Tier 3
-//! consumes them, because a type folder is both a Markdown convention and a SQL
-//! view, and a wikilink is both a body construct and a graph edge.
+//! three tiers directly; `api` exposes command workflows over [`DataBackend`],
+//! and `tier1` owns `hyalo-core` and `hyalo-mdlint`. Tier 1 owns the shared
+//! schema-folder and link types; Tier 3 consumes them, because a type folder is
+//! both a Markdown convention and a SQL view, and a wikilink is both a body
+//! construct and a graph edge.
 //!
 //! # Example
 //!
@@ -45,6 +47,8 @@
 
 pub mod api;
 pub mod backend;
+#[doc(hidden)]
+pub mod diff;
 pub mod error;
 pub mod projection;
 pub mod rpc;
@@ -55,7 +59,7 @@ pub mod tier3;
 pub mod types;
 pub mod vector;
 
-pub use backend::{DataBackend, LoadedDocument, projection_for};
+pub use backend::{DataBackend, LoadedDocument};
 
 pub use error::{Error, Result};
 pub use projection::{DocumentSnapshot, MarkdownProjection};

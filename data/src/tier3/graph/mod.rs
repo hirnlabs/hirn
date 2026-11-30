@@ -151,16 +151,8 @@ impl GraphIndex {
         let result = self
             .db
             .execute_language("MATCH (n) RETURN id(n) AS id", "cypher", None)?;
-        let ids: Vec<grafeo::NodeId> = result
-            .rows()
-            .iter()
-            .filter_map(|row| match row.first() {
-                Some(Value::Int64(id)) => u64::try_from(*id).ok().map(grafeo::NodeId::new),
-                _ => None,
-            })
-            .collect();
-        for id in ids {
-            self.db.detach_delete_node(id)?;
+        for id in collect_u64_ids(result.rows()) {
+            self.db.detach_delete_node(grafeo::NodeId::new(id))?;
         }
         Ok(())
     }
@@ -208,16 +200,8 @@ impl GraphIndex {
             "MATCH (d) WHERE id(d) = $id MATCH (d)-[r]->() RETURN id(r) AS id",
             params,
         )?;
-        let ids: Vec<grafeo::EdgeId> = result
-            .rows()
-            .iter()
-            .filter_map(|row| match row.first() {
-                Some(Value::Int64(id)) => u64::try_from(*id).ok().map(grafeo::EdgeId::new),
-                _ => None,
-            })
-            .collect();
-        for id in ids {
-            self.db.delete_edge(id)?;
+        for id in collect_u64_ids(result.rows()) {
+            self.db.delete_edge(grafeo::EdgeId::new(id))?;
         }
         Ok(())
     }
@@ -229,16 +213,8 @@ impl GraphIndex {
             "MATCH (b:Block {doc_path: $path}) RETURN id(b) AS id",
             params,
         )?;
-        let ids: Vec<grafeo::NodeId> = result
-            .rows()
-            .iter()
-            .filter_map(|row| match row.first() {
-                Some(Value::Int64(id)) => u64::try_from(*id).ok().map(grafeo::NodeId::new),
-                _ => None,
-            })
-            .collect();
-        for id in ids {
-            self.db.detach_delete_node(id)?;
+        for id in collect_u64_ids(result.rows()) {
+            self.db.detach_delete_node(grafeo::NodeId::new(id))?;
         }
         Ok(())
     }
@@ -246,23 +222,15 @@ impl GraphIndex {
     /// Delete ghost documents that no longer have any edge.
     fn clean_orphan_ghosts(&mut self) -> Result<()> {
         let result = self.db.execute_language(
-            "MATCH (d:Document {is_ghost: true}) RETURN d.path AS path",
+            "MATCH (d:Document {is_ghost: true}) RETURN id(d) AS id",
             "cypher",
             None,
         )?;
-        let paths: Vec<String> = result
-            .rows()
-            .iter()
-            .filter_map(|row| match row.first() {
-                Some(Value::String(path)) => Some(path.as_str().to_string()),
-                _ => None,
-            })
-            .collect();
-        for path in paths {
+        for id in collect_u64_ids(result.rows()) {
             let mut params = HashMap::new();
-            params.insert("path".to_string(), Value::from(path.as_str()));
+            params.insert("id".to_string(), Value::from(id as i64));
             let degree = self.db.execute_with_params(
-                "MATCH (d:Document {path: $path})-[r]-() RETURN count(r) AS n",
+                "MATCH (d)-[r]-() WHERE id(d) = $id RETURN count(r) AS n",
                 params,
             )?;
             let connected = degree
@@ -274,10 +242,8 @@ impl GraphIndex {
                     _ => None,
                 })
                 .unwrap_or(0);
-            if connected == 0
-                && let Some(id) = self.find_document(&DocPath::new(path))?
-            {
-                self.db.detach_delete_node(id)?;
+            if connected == 0 {
+                self.db.detach_delete_node(grafeo::NodeId::new(id))?;
             }
         }
         Ok(())
@@ -321,6 +287,15 @@ impl GraphIndex {
         )?;
         Ok(id)
     }
+}
+
+fn collect_u64_ids(rows: &[Vec<Value>]) -> Vec<u64> {
+    rows.iter()
+        .filter_map(|row| match row.first() {
+            Some(Value::Int64(id)) => u64::try_from(*id).ok(),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Reject openCypher write clauses, ignoring string literals.

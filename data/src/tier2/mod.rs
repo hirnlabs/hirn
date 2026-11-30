@@ -8,11 +8,17 @@
 
 pub mod doc;
 pub mod store;
-pub mod streaming;
 pub mod watch;
 pub mod writeback;
 
 pub use doc::{LoroDocument, doc_from_snapshot, snapshot_from_doc, snapshot_from_json};
 pub use store::LoroStore;
-pub use watch::{EchoGuard, FileEvent, FileEventKind, Watcher, debounce_interval};
-pub use writeback::{atomic_write, flush_interval};
+pub use watch::{EchoGuard, FileEvent, FileEventKind, Watcher};
+
+/// Default write-back flush cadence in milliseconds (500 ms).
+pub const FLUSH_INTERVAL_MS: u64 = 500;
+
+/// Default write-back flush interval between Loro edits and disk writes.
+pub fn flush_interval() -> std::time::Duration {
+    std::time::Duration::from_millis(FLUSH_INTERVAL_MS)
+}

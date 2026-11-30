@@ -14,9 +14,7 @@ use serde_json::{Value, json};
 
 use crate::backend::DataBackend;
 use crate::error::{Error, Result};
-use crate::types::{
-    BlockId, BlockKind, DocPath, NodeHandle, PropertyValue, SubscriptionId, TypeName,
-};
+use crate::types::{BlockKind, DocPath, NodeHandle, PropertyValue, SubscriptionId, TypeName};
 
 /// JSON-RPC version marker.
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -88,10 +86,15 @@ pub struct ChangeNotification {
     pub operation: String,
 }
 
+struct Subscription {
+    methods: Vec<String>,
+    doc: Option<DocPath>,
+}
+
 /// The RPC handler over one [`DataBackend`].
 pub struct RpcServer {
     backend: Arc<Mutex<DataBackend>>,
-    subscriptions: Arc<Mutex<HashMap<SubscriptionId, Vec<String>>>>,
+    subscriptions: Arc<Mutex<HashMap<SubscriptionId, Subscription>>>,
     pending: Arc<Mutex<Vec<Value>>>,
     next_subscription: AtomicU64,
 }
@@ -137,7 +140,9 @@ impl RpcServer {
             Err(error) => {
                 let (code, message) = match &error {
                     Error::NotFound(msg) => (codes::INVALID_PARAMS, format!("not found: {msg}")),
-                    Error::Invalid(msg) => (codes::INVALID_PARAMS, msg.clone()),
+                    Error::Invalid(msg) | Error::StaleIndex(msg) => {
+                        (codes::INVALID_PARAMS, msg.clone())
+                    }
                     Error::Rpc(msg) => (codes::METHOD_NOT_FOUND, msg.clone()),
                     other => (codes::INTERNAL_ERROR, other.to_string()),
                 };
@@ -166,6 +171,7 @@ impl RpcServer {
         match method {
             "data.doc.load" => self.doc_load(params),
             "data.doc.moveBlock" => self.doc_move_block(params),
+            "data.doc.swapBlocks" => self.doc_swap_blocks(params),
             "data.doc.rename" => self.doc_rename(params),
             "data.doc.delete" => self.doc_delete(params),
             "data.doc.changeType" => self.doc_change_type(params),
@@ -199,21 +205,51 @@ impl RpcServer {
         let doc = doc_param(params)?;
         let from = usize_param(params, "from")?;
         let to = usize_param(params, "to")?;
-        let mut backend = self.lock()?;
-        backend.load(&doc)?;
-        let document = backend
-            .document(&doc)
-            .ok_or_else(|| Error::NotFound(doc.to_string()))?;
-        document.move_block(from, to)?;
-        backend.flush(&doc)?;
+        {
+            let mut backend = self.lock()?;
+            backend.load(&doc)?;
+            backend.open_doc(&doc)?.move_block(from, to)?;
+            backend.flush(&doc)?;
+        }
+        self.emit_change(&NodeHandle::document(doc.clone()), "moveBlock", "data.doc.moveBlock");
         Ok(json!({ "doc_path": doc.as_str(), "from": from, "to": to }))
+    }
+
+    fn doc_swap_blocks(&self, params: &Value) -> Result<Value> {
+        let doc = doc_param(params)?;
+        let a = usize_param(params, "a").or_else(|_| usize_param(params, "from"))?;
+        let b = usize_param(params, "b").or_else(|_| usize_param(params, "to"))?;
+        {
+            let mut backend = self.lock()?;
+            backend.load(&doc)?;
+            let document = backend.open_doc(&doc)?;
+            let len = document.blocks().len();
+            if a >= len || b >= len {
+                return Err(Error::Invalid(format!(
+                    "block index out of range ({a}, {b} for {len} blocks)"
+                )));
+            }
+            let (lo, hi) = (a.min(b), a.max(b));
+            if lo != hi {
+                document.move_block(hi, lo)?;
+                if hi > lo + 1 {
+                    document.move_block(lo + 1, hi)?;
+                }
+            }
+            backend.flush(&doc)?;
+        }
+        self.emit_change(&NodeHandle::document(doc.clone()), "swap", "data.doc.swapBlocks");
+        Ok(json!({ "doc_path": doc.as_str(), "a": a, "b": b }))
     }
 
     fn doc_rename(&self, params: &Value) -> Result<Value> {
         let doc = doc_param(params)?;
         let new_path = DocPath::new(str_param(params, "to")?);
-        let mut backend = self.lock()?;
-        backend.rename(&doc, &new_path)?;
+        {
+            let mut backend = self.lock()?;
+            backend.rename(&doc, &new_path)?;
+        }
+        self.emit_move_change(&doc, &new_path, "rename", "data.doc.rename");
         Ok(json!({
             "doc_path": new_path.as_str(),
             "previous": doc.as_str(),
@@ -222,17 +258,24 @@ impl RpcServer {
 
     fn doc_delete(&self, params: &Value) -> Result<Value> {
         let doc = doc_param(params)?;
-        let mut backend = self.lock()?;
-        backend.delete(&doc)?;
+        {
+            let mut backend = self.lock()?;
+            backend.delete(&doc)?;
+        }
+        self.emit_change(&NodeHandle::document(doc.clone()), "deleteDoc", "data.doc.delete");
         Ok(json!({ "deleted": doc.as_str() }))
     }
 
     fn doc_change_type(&self, params: &Value) -> Result<Value> {
         let doc = doc_param(params)?;
         let target = TypeName::new(str_param(params, "type")?);
-        let mut backend = self.lock()?;
-        let moved = backend.path_in_type(&doc, &target)?;
-        let violations = backend.change_type(&doc, &target)?;
+        let (moved, violations) = {
+            let mut backend = self.lock()?;
+            let moved = backend.path_in_type(&doc, &target)?;
+            let violations = backend.change_type(&doc, &target)?;
+            (moved, violations)
+        };
+        self.emit_move_change(&doc, &moved, "changeType", "data.doc.changeType");
         Ok(json!({
             "doc_path": moved.as_str(),
             "previous": doc.as_str(),
@@ -243,28 +286,42 @@ impl RpcServer {
 
     fn query(&self, params: &Value) -> Result<Value> {
         let backend = self.lock()?;
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
         if let Some(sql) = params.get("sql").and_then(Value::as_str) {
-            return Ok(json!({ "rows": backend.query_sql(sql)? }));
+            return Ok(json!({ "rows": attach_handles(backend.query_sql(sql)?) }));
         }
         if let Some(cypher) = params
             .get("graph")
             .and_then(Value::as_str)
             .or_else(|| params.get("cypher").and_then(Value::as_str))
         {
-            return Ok(json!({ "rows": backend.query_graph(cypher)? }));
+            return Ok(json!({ "rows": attach_handles(backend.query_graph(cypher)?) }));
         }
         if let Some(text) = params.get("text").and_then(Value::as_str) {
-            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
             return Ok(json!({ "rows": backend.query_full_text(text, limit)? }));
         }
-        if params.get("vector").is_some() {
-            return Err(Error::Invalid(
-                "vector queries need an embedder: open the vector tier through `SqliteVectorIndex`"
-                    .into(),
-            ));
+        if let Some(vector) = params.get("vector") {
+            let hits = if let Some(arr) = vector.as_array() {
+                let query: Vec<f32> = arr
+                    .iter()
+                    .map(|v| {
+                        v.as_f64()
+                            .map(|n| n as f32)
+                            .ok_or_else(|| Error::Invalid("`vector` array must contain numbers".into()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                backend.query_vectors(&query, limit)?
+            } else if let Some(text) = vector.as_str() {
+                backend.query_vectors_text(text, limit)?
+            } else {
+                return Err(Error::Invalid(
+                    "`vector` must be a query string or float array".into(),
+                ));
+            };
+            return Ok(json!({ "rows": hits }));
         }
         Err(Error::Invalid(
-            "data.query needs one of `sql`, `graph`, `text`".into(),
+            "data.query needs one of `sql`, `graph`, `text`, `vector`".into(),
         ))
     }
 
@@ -283,66 +340,62 @@ impl RpcServer {
         )
         .map_err(|e| Error::Invalid(format!("bad handle: {e}")))?;
         let operation = str_param(params, "op")?;
-        let mut backend = self.lock()?;
-        backend.load(&handle.doc_path)?;
-        let document = backend
-            .document(&handle.doc_path)
-            .ok_or_else(|| Error::NotFound(handle.doc_path.to_string()))?;
+        {
+            let mut backend = self.lock()?;
+            backend.load(&handle.doc_path)?;
+            let document = backend.open_doc(&handle.doc_path)?;
 
-        let frontmatter_only = match operation {
-            "set" => {
-                let value = PropertyValue::from_json(params.get("value").unwrap_or(&Value::Null));
-                if let Some(key) = &handle.property_key {
-                    document.set_property(key, &value)?;
-                    true
-                } else if let Some(block_id) = &handle.block_id {
-                    let text = match &value {
-                        PropertyValue::String(text) => text.clone(),
-                        other => other.to_sql().to_string(),
-                    };
-                    document.set_block_text(block_id, &text)?;
-                    false
-                } else {
-                    return Err(Error::Invalid(
-                        "`set` needs a property_key or a block_id on the handle".into(),
-                    ));
+            let frontmatter_only = match operation {
+                "set" => {
+                    let value =
+                        PropertyValue::from_json(params.get("value").unwrap_or(&Value::Null));
+                    if let Some(key) = &handle.property_key {
+                        document.set_property(key, &value)?;
+                        true
+                    } else if let Some(block_id) = &handle.block_id {
+                        let text = match &value {
+                            PropertyValue::String(text) => text.clone(),
+                            other => other.to_sql().to_string(),
+                        };
+                        document.set_block_text(block_id, &text)?;
+                        false
+                    } else {
+                        return Err(Error::Invalid(
+                            "`set` needs a property_key or a block_id on the handle".into(),
+                        ));
+                    }
                 }
-            }
-            "delete" => {
-                if let Some(key) = &handle.property_key {
-                    document.delete_property(key)?;
-                    true
-                } else if let Some(block_id) = &handle.block_id {
-                    document.delete_block(block_id)?;
-                    false
-                } else {
-                    return Err(Error::Invalid(
-                        "`delete` needs a property_key or a block_id on the handle".into(),
-                    ));
+                "delete" => {
+                    if let Some(key) = &handle.property_key {
+                        document.delete_property(key)?;
+                        true
+                    } else if let Some(block_id) = &handle.block_id {
+                        document.delete_block(block_id)?;
+                        false
+                    } else {
+                        return Err(Error::Invalid(
+                            "`delete` needs a property_key or a block_id on the handle".into(),
+                        ));
+                    }
                 }
+                "append" => {
+                    let text = str_param(params, "text")?;
+                    document.append_block(BlockKind::Paragraph, text)?;
+                    false
+                }
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "unknown mutation `{other}`: use set, delete or append"
+                    )));
+                }
+            };
+            if frontmatter_only {
+                backend.flush_frontmatter(&handle.doc_path)?;
+            } else {
+                backend.flush(&handle.doc_path)?;
             }
-            "append" => {
-                let text = str_param(params, "text")?;
-                document.append_block(BlockKind::Paragraph, text)?;
-                false
-            }
-            other => {
-                return Err(Error::Invalid(format!(
-                    "unknown mutation `{other}`: use set, delete or append"
-                )));
-            }
-        };
-        if frontmatter_only {
-            backend.flush_frontmatter(&handle.doc_path)?;
-        } else {
-            backend.flush(&handle.doc_path)?;
         }
-        drop(backend);
-        let change = Self::change_for(&handle, operation);
-        let notifications = self.notifications(&change);
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.extend(notifications.iter().cloned());
-        }
+        let notifications = self.emit_change(&handle, operation, "data.mutate");
         Ok(json!({
             "handle": handle,
             "op": operation,
@@ -364,16 +417,25 @@ impl RpcServer {
             .unwrap_or_else(|| {
                 vec![
                     "data.doc.load".to_string(),
+                    "data.doc.moveBlock".to_string(),
+                    "data.doc.swapBlocks".to_string(),
+                    "data.doc.rename".to_string(),
+                    "data.doc.delete".to_string(),
+                    "data.doc.changeType".to_string(),
                     "data.query".to_string(),
                     "data.mutate".to_string(),
                 ]
             });
+        let doc = params
+            .get("doc")
+            .and_then(Value::as_str)
+            .map(DocPath::new);
         let id = SubscriptionId::new(format!(
             "sub-{}",
             self.next_subscription.fetch_add(1, Ordering::Relaxed)
         ));
         if let Ok(mut subscriptions) = self.subscriptions.lock() {
-            subscriptions.insert(id.clone(), methods);
+            subscriptions.insert(id.clone(), Subscription { methods, doc });
         }
         Ok(json!({ "subscription": id }))
     }
@@ -394,20 +456,53 @@ impl RpcServer {
             .map_err(|_| Error::Invalid("backend lock poisoned".into()))
     }
 
+    fn emit_change(&self, handle: &NodeHandle, op: &str, method: &str) -> Vec<Value> {
+        self.emit_notification(Self::change_for(handle, op), method)
+    }
+
+    fn emit_move_change(&self, old: &DocPath, new: &DocPath, op: &str, method: &str) -> Vec<Value> {
+        let change = ChangeNotification {
+            doc_path: new.clone(),
+            handles: vec![
+                NodeHandle::document(old.clone()),
+                NodeHandle::document(new.clone()),
+            ],
+            operation: op.to_string(),
+        };
+        self.emit_notification(change, method)
+    }
+
+    fn emit_notification(&self, change: ChangeNotification, method: &str) -> Vec<Value> {
+        let notifications = self.notifications_for_method(&change, method);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.extend(notifications.iter().cloned());
+        }
+        notifications
+    }
+
     /// Notifications for the subscriptions a mutation affects.
     ///
-    /// Every registered subscription is re-emitted once per mutation, with the
+    /// Every matching subscription is re-emitted once per mutation, with the
     /// handles the mutation touched, so a client can re-run its query. The
     /// messages are JSON-RPC notifications (no `id`): a transport writes them
     /// to the same stream it answers requests on.
     pub fn notifications(&self, change: &ChangeNotification) -> Vec<Value> {
-        let method = operation_method(&change.operation);
+        self.notifications_for_method(change, operation_method(&change.operation))
+    }
+
+    fn notifications_for_method(&self, change: &ChangeNotification, method: &str) -> Vec<Value> {
         let Ok(subscriptions) = self.subscriptions.lock() else {
             return Vec::new();
         };
         subscriptions
             .iter()
-            .filter(|(_, methods)| methods.iter().any(|wanted| wanted == method))
+            .filter(|(_, sub)| {
+                sub.methods.iter().any(|wanted| {
+                    wanted == method || (wanted == "data.query" && is_mutation_method(method))
+                }) && sub.doc.as_ref().is_none_or(|d| {
+                    d == &change.doc_path || change.handles.iter().any(|h| &h.doc_path == d)
+                })
+            })
             .map(|(id, _)| {
                 json!({
                     "jsonrpc": JSONRPC_VERSION,
@@ -431,6 +526,33 @@ impl RpcServer {
     }
 }
 
+fn attach_handles(rows: Vec<Value>) -> Vec<Value> {
+    rows.into_iter()
+        .map(|mut row| {
+            if let Some(obj) = row.as_object_mut()
+                && !obj.contains_key("handle")
+                && let Some(doc_path) = obj
+                    .get("doc_path")
+                    .or_else(|| obj.get("path"))
+                    .and_then(Value::as_str)
+                    .map(DocPath::new)
+            {
+                let handle = if let Some(block_id) = obj.get("block_id").and_then(Value::as_str) {
+                    NodeHandle::block(doc_path, block_id)
+                } else if let Some(key) = obj.get("key").and_then(Value::as_str) {
+                    NodeHandle::property(doc_path, key)
+                } else {
+                    NodeHandle::document(doc_path)
+                };
+                if let Ok(value) = serde_json::to_value(handle) {
+                    obj.insert("handle".to_string(), value);
+                }
+            }
+            row
+        })
+        .collect()
+}
+
 impl Response {
     fn error(id: Option<Value>, code: i64, message: &str) -> Self {
         Self {
@@ -451,8 +573,25 @@ fn operation_method(operation: &str) -> &'static str {
     match operation {
         "load" => "data.doc.load",
         "query" => "data.query",
+        "moveBlock" => "data.doc.moveBlock",
+        "swap" => "data.doc.swapBlocks",
+        "rename" => "data.doc.rename",
+        "deleteDoc" => "data.doc.delete",
+        "changeType" => "data.doc.changeType",
         _ => "data.mutate",
     }
+}
+
+fn is_mutation_method(method: &str) -> bool {
+    matches!(
+        method,
+        "data.mutate"
+            | "data.doc.moveBlock"
+            | "data.doc.swapBlocks"
+            | "data.doc.rename"
+            | "data.doc.delete"
+            | "data.doc.changeType"
+    )
 }
 
 fn doc_param(params: &Value) -> Result<DocPath> {
@@ -474,7 +613,149 @@ fn usize_param(params: &Value, key: &str) -> Result<usize> {
         .ok_or_else(|| Error::Invalid(format!("missing integer parameter `{key}`")))
 }
 
-/// A block id, for callers building handles from RPC results.
-pub fn block_handle(doc: &DocPath, id: &BlockId) -> NodeHandle {
-    NodeHandle::block(doc.clone(), id.clone())
+#[cfg(test)]
+mod tests {
+    use super::{Request, RpcServer};
+    use crate::backend::DataBackend;
+    use crate::tier3::sqlite;
+    use crate::types::DocPath;
+    use crate::vector::EMBEDDING_DIM;
+    use serde_json::{Value, json};
+
+    fn setup() -> (tempfile::TempDir, RpcServer) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes/a.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "---\ntitle: A\n---\n\nFirst.\n\nSecond.\n\nThird.\n").unwrap();
+        let mut backend = DataBackend::open(dir.path()).unwrap();
+        backend.rebuild_index().unwrap();
+        (dir, RpcServer::new(backend))
+    }
+
+    fn call(server: &RpcServer, method: &str, params: Value) -> Value {
+        let resp = server.handle(&Request {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: method.into(),
+            params,
+        });
+        serde_json::to_value(resp).unwrap()
+    }
+
+    #[test]
+    fn swap_blocks_vector_query_row_handles_and_doc_subscriptions() {
+        let (_dir, server) = setup();
+
+        // Swap blocks 0 and 2, and verify notification is scoped to doc.
+        call(
+            &server,
+            "data.subscribe",
+            json!({ "methods": ["data.doc.swapBlocks"], "doc": "notes/a.md" }),
+        );
+        call(
+            &server,
+            "data.subscribe",
+            json!({ "methods": ["data.doc.swapBlocks"], "doc": "notes/other.md" }),
+        );
+        let swapped = call(
+            &server,
+            "data.doc.swapBlocks",
+            json!({ "doc": "notes/a.md", "a": 0, "b": 2 }),
+        );
+        assert!(swapped["error"].is_null(), "{swapped}");
+        assert_eq!(server.drain_notifications().len(), 1);
+
+        let loaded = call(&server, "data.doc.load", json!({ "doc": "notes/a.md" }));
+        let blocks = loaded["result"]["blocks"].as_array().unwrap();
+        assert_eq!(blocks[0]["text"], "Third.");
+        assert_eq!(blocks[2]["text"], "First.");
+
+        // SQL and graph rows include NodeHandles when doc_path/path is selected.
+        let sql_rows = call(
+            &server,
+            "data.query",
+            json!({ "sql": "SELECT doc_path, block_id FROM blocks LIMIT 1" }),
+        );
+        assert_eq!(
+            sql_rows["result"]["rows"][0]["handle"]["doc_path"],
+            "notes/a.md"
+        );
+        assert!(sql_rows["result"]["rows"][0]["handle"]["block_id"].is_string());
+
+        let prop_rows = call(
+            &server,
+            "data.query",
+            json!({ "sql": "SELECT doc_path, key FROM properties LIMIT 1" }),
+        );
+        assert_eq!(
+            prop_rows["result"]["rows"][0]["handle"]["property_key"],
+            "title"
+        );
+
+        // Renaming notifies subscribers watching the old path too.
+        call(
+            &server,
+            "data.subscribe",
+            json!({ "methods": ["data.doc.rename"], "doc": "notes/a.md" }),
+        );
+        call(
+            &server,
+            "data.doc.rename",
+            json!({ "doc": "notes/a.md", "to": "notes/b.md" }),
+        );
+        assert_eq!(server.drain_notifications().len(), 1);
+        call(
+            &server,
+            "data.doc.rename",
+            json!({ "doc": "notes/b.md", "to": "notes/a.md" }),
+        );
+        server.drain_notifications();
+
+        // Vector query accepts raw float arrays directly.
+        {
+            let backend = server.backend.lock().unwrap();
+            let mut vec = vec![0.0f32; EMBEDDING_DIM];
+            vec[0] = 1.0;
+            sqlite::upsert_vector(
+                backend.index(),
+                &DocPath::new("notes/a.md"),
+                blocks[0]["id"].as_str().unwrap(),
+                &vec,
+            )
+            .unwrap();
+        }
+        let mut query = vec![0.0f32; EMBEDDING_DIM];
+        query[0] = 1.0;
+        let vec_rows = call(&server, "data.query", json!({ "vector": query, "limit": 1 }));
+        assert_eq!(
+            vec_rows["result"]["rows"][0]["handle"]["doc_path"],
+            "notes/a.md"
+        );
+
+        // `data.query` subscribers receive notifications on mutations, and `deleteDoc` routes cleanly.
+        call(&server, "data.subscribe", json!({ "methods": ["data.query"] }));
+        let mut_resp = call(
+            &server,
+            "data.mutate",
+            json!({
+                "op": "set",
+                "handle": { "doc_path": "notes/a.md", "property_key": "title" },
+                "value": "A2",
+            }),
+        );
+        assert!(mut_resp["error"].is_null());
+        assert_eq!(server.drain_notifications().len(), 1);
+
+        call(
+            &server,
+            "data.subscribe",
+            json!({ "methods": ["data.doc.delete"], "doc": "notes/a.md" }),
+        );
+        let del_notes = server.notifications(&RpcServer::change_for(
+            &crate::types::NodeHandle::document(DocPath::new("notes/a.md")),
+            "deleteDoc",
+        ));
+        // Both the `data.query` subscription and the `data.doc.delete` subscription match `deleteDoc`.
+        assert_eq!(del_notes.len(), 2);
+    }
 }

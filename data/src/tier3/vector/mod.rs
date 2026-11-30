@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use blake3::Hasher;
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 
 use crate::error::{Error, Result};
@@ -20,11 +19,11 @@ pub const MODEL: EmbeddingModel = EmbeddingModel::AllMiniLML6V2;
 
 /// The `sqlite-vec` implementation of [`VectorIndex`].
 ///
-/// The connection sits behind a `Mutex` because `rusqlite::Connection` is not
-/// `Sync`; the embedder needs `&mut self` for the same reason. Both are already
-/// serialised, so the lock costs nothing real.
+/// The connection inside `IndexDb` and the embedder both sit behind `Mutex`es
+/// because `rusqlite::Connection` is not `Sync` and `TextEmbedding` needs
+/// `&mut self`.
 pub struct SqliteVectorIndex {
-    db: Mutex<IndexDb>,
+    db: IndexDb,
     embedder: Mutex<TextEmbedding>,
 }
 
@@ -59,7 +58,7 @@ impl SqliteVectorIndex {
             .map_err(|_| Error::Embedding("embedding runtime could not be initialised".into()))?
             .map_err(|e| Error::Embedding(e.to_string()))?;
         Ok(Self {
-            db: Mutex::new(db),
+            db,
             embedder: Mutex::new(embedder),
         })
     }
@@ -77,73 +76,62 @@ impl SqliteVectorIndex {
             .pop()
             .ok_or_else(|| Error::Embedding("model returned no embedding".into()))
     }
-
-    fn lock_db(&self) -> Result<std::sync::MutexGuard<'_, IndexDb>> {
-        self.db
-            .lock()
-            .map_err(|_| Error::Embedding("index lock poisoned".into()))
-    }
 }
 
-/// `blake3` of a chunk's text, hex-encoded.
-pub fn chunk_hash(text: &str) -> String {
-    let mut hasher = Hasher::new();
-    hasher.update(text.as_bytes());
-    hasher.finalize().to_hex().to_string()
-}
+pub use crate::vector::chunk_hash;
 
 impl VectorIndex for SqliteVectorIndex {
     fn upsert_document(&self, doc: &DocPath, chunks: &[VectorChunk]) -> Result<()> {
-        let known = {
-            let db = self.lock_db()?;
-            sqlite::read_chunk_hashes(&db, doc)?
-        };
-        let mut embedder = self
-            .embedder
-            .lock()
-            .map_err(|_| Error::Embedding("embedder lock poisoned".into()))?;
-
-        for chunk in chunks {
-            let hash = chunk_hash(&chunk.text);
-            if known.get(chunk.block_id.as_str()) == Some(&hash) {
-                continue;
+        let known = sqlite::read_chunk_hashes(&self.db, doc)?;
+        let mut pending: Vec<(&str, Vec<f32>, String)> = Vec::new();
+        {
+            let mut embedder = self
+                .embedder
+                .lock()
+                .map_err(|_| Error::Embedding("embedder lock poisoned".into()))?;
+            for chunk in chunks {
+                let hash = chunk_hash(&chunk.text);
+                if known.get(chunk.block_id.as_str()) == Some(&hash) {
+                    continue;
+                }
+                let mut vectors = embedder
+                    .embed([chunk.text.as_str()], Some(1))
+                    .map_err(|e| Error::Embedding(e.to_string()))?;
+                let vector = vectors
+                    .pop()
+                    .ok_or_else(|| Error::Embedding("model returned no embedding".into()))?;
+                if vector.len() != EMBEDDING_DIM {
+                    return Err(Error::Embedding(format!(
+                        "expected {EMBEDDING_DIM} dimensions, got {}",
+                        vector.len()
+                    )));
+                }
+                pending.push((chunk.block_id.as_str(), vector, hash));
             }
-            let mut vectors = embedder
-                .embed([chunk.text.as_str()], Some(1))
-                .map_err(|e| Error::Embedding(e.to_string()))?;
-            let vector = vectors
-                .pop()
-                .ok_or_else(|| Error::Embedding("model returned no embedding".into()))?;
-            if vector.len() != EMBEDDING_DIM {
-                return Err(Error::Embedding(format!(
-                    "expected {EMBEDDING_DIM} dimensions, got {}",
-                    vector.len()
-                )));
-            }
-            let mut db = self.lock_db()?;
-            sqlite::upsert_vector(&mut db, doc, chunk.block_id.as_str(), &vector)?;
-            sqlite::write_chunk_hash(&mut db, doc, chunk.block_id.as_str(), &hash)?;
         }
 
         // Blocks removed since the last derivation must not keep a stale
         // embedding or a hash that would make a later re-add skip embedding.
         let live: std::collections::HashSet<&str> =
             chunks.iter().map(|chunk| chunk.block_id.as_str()).collect();
-        let mut db = self.lock_db()?;
-        for stale in known.keys().filter(|id| !live.contains(id.as_str())) {
-            sqlite::delete_chunk(&mut db, doc, stale)?;
-        }
-        Ok(())
+        let stale: Vec<&str> = known
+            .keys()
+            .filter(|id| !live.contains(id.as_str()))
+            .map(String::as_str)
+            .collect();
+        let upserts: Vec<(&str, &[f32], &str)> = pending
+            .iter()
+            .map(|(id, vector, hash)| (*id, vector.as_slice(), hash.as_str()))
+            .collect();
+        sqlite::replace_document_vectors(&self.db, doc, &upserts, &stale)
     }
 
     fn delete_document(&self, doc: &DocPath) -> Result<()> {
-        let mut db = self.lock_db()?;
-        sqlite::delete_vectors(&mut db, doc)
+        sqlite::delete_vectors(&self.db, doc)
     }
 
     fn search(&self, query: &[f32], k: usize) -> Result<Vec<VectorHit>> {
-        let db = self.lock_db()?;
-        let rows = sqlite::search_vectors(&db, query, k)?;
+        let rows = sqlite::search_vectors(&self.db, query, k)?;
         Ok(rows
             .into_iter()
             .map(|(doc, block, distance)| VectorHit {
@@ -154,7 +142,6 @@ impl VectorIndex for SqliteVectorIndex {
     }
 
     fn len(&self) -> Result<usize> {
-        let db = self.lock_db()?;
-        db.vector_count()
+        self.db.vector_count()
     }
 }

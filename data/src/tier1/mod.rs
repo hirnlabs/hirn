@@ -3,14 +3,13 @@
 //! Owns `hyalo-core` and `hyalo-mdlint`. Nothing here knows about Loro or
 //! SQLite; the only outward door is the [`MarkdownProjection`] trait.
 
-use hyalo_core::links::extract_links_from_text;
 use hyalo_core::schema::SchemaConfig;
 
 use crate::error::{Error, Result};
 use crate::projection::{DocumentSnapshot, MarkdownProjection};
 use crate::types::{Block, BlockId, BlockKind, DocPath, PropertyValue};
 
-pub mod diff;
+pub use crate::diff;
 pub mod links;
 pub mod lint;
 pub mod render;
@@ -251,65 +250,3 @@ fn is_list_item(line: &str) -> bool {
     let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
     digits > 0 && trimmed[digits..].starts_with(['.', ')'])
 }
-
-/// Whether the document's frontmatter satisfies the attached schema.
-///
-/// Returns one message per violation; an empty vector means valid.
-pub fn validate(schema: &SchemaConfig, doc: &DocPath, snapshot: &DocumentSnapshot) -> Vec<String> {
-    let explicit_type = snapshot.property("type").and_then(|value| match value {
-        PropertyValue::String(s) => Some(s.clone()),
-        _ => None,
-    });
-    let type_name =
-        explicit_type.or_else(|| schema.bind.type_for(doc.as_str()).map(str::to_string));
-    match type_name {
-        Some(type_name) => validate_for_type(schema, doc, snapshot, &type_name),
-        None => Vec::new(),
-    }
-}
-
-/// Validate a document against one explicit type, ignoring path binding.
-///
-/// `change_type` validates against the folder the document is moving *to*,
-/// not the folder it came from.
-pub fn validate_for_type(
-    schema: &SchemaConfig,
-    doc: &DocPath,
-    snapshot: &DocumentSnapshot,
-    type_name: &str,
-) -> Vec<String> {
-    let mut violations = Vec::new();
-    let merged = schema.merged_schema_for_type(type_name);
-    for required in &merged.required {
-        let present = snapshot
-            .property(required)
-            .is_some_and(|value| !matches!(value, PropertyValue::Null));
-        if !present {
-            violations.push(format!(
-                "{}: missing required property `{required}` for type `{type_name}`",
-                doc.as_str()
-            ));
-        }
-    }
-    violations
-}
-
-/// Wikilinks and markdown links written in one document's body.
-pub fn body_links(snapshot: &DocumentSnapshot) -> Vec<hyalo_core::links::Link> {
-    let mut out = Vec::new();
-    for block in &snapshot.blocks {
-        extract_links_from_text(&block.text, &mut out);
-    }
-    out
-}
-
-/// Read and parse a Markdown file from disk.
-pub fn read_document(root: &std::path::Path, doc: &DocPath) -> Result<DocumentSnapshot> {
-    let path = doc.to_fs_path(root);
-    let source = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
-    parse_document(doc, &source)
-}
-
-/// The `hyalo-core` framing helper, re-exported for callers that need the raw
-/// frontmatter bytes without a full parse.
-pub use hyalo_core::frontmatter::read_frame as read_frame_export;

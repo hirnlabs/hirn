@@ -7,6 +7,7 @@
 //! These types live in Tier 1 because a type folder is a Markdown convention
 //! first; Tier 3 consumes them when it builds its views.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use hyalo_core::schema::{PropertyConstraint, SchemaBind, SchemaConfig, TypeSchema};
@@ -14,7 +15,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::types::TypeName;
+use crate::types::{PropertyType, PropertyValue, TypeName};
 
 /// The raw `schema.toml` shape.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -72,6 +73,15 @@ pub struct RawProperty {
     pub key_patterns: IndexMap<String, String>,
 }
 
+impl RawProperty {
+    /// Normalised property value type, if declared.
+    pub fn property_type(&self) -> Option<PropertyType> {
+        self.kind
+            .as_deref()
+            .and_then(PropertyType::from_schema_kind)
+    }
+}
+
 /// A loaded type folder.
 #[derive(Debug, Clone)]
 pub struct TypeFolder {
@@ -106,16 +116,19 @@ impl TypeFolder {
         self.schema.properties.keys().cloned().collect()
     }
 
-    /// The SQLite storage class for one declared property.
-    pub fn property_sql_type(&self, property: &str) -> &'static str {
-        match self
-            .schema
+    /// Normalised property value type for a declared property key.
+    pub fn property_type(&self, property: &str) -> Option<PropertyType> {
+        self.schema
             .properties
             .get(property)
-            .and_then(|p| p.kind.as_deref())
-        {
-            Some("number") => "REAL",
-            Some("boolean") => "INTEGER",
+            .and_then(RawProperty::property_type)
+    }
+
+    /// The SQLite storage class for one declared property.
+    pub fn property_sql_type(&self, property: &str) -> &'static str {
+        match self.property_type(property) {
+            Some(PropertyType::Number) => "REAL",
+            Some(PropertyType::Boolean) => "INTEGER",
             _ => "TEXT",
         }
     }
@@ -134,7 +147,7 @@ pub fn discover(project_root: &Path) -> Result<Vec<TypeFolder>> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || name == "target" || name == "node_modules" {
+            if crate::types::is_ignored_dir(&name) {
                 continue;
             }
             if path.join("schema.toml").is_file() {
@@ -223,4 +236,169 @@ fn constraint_for(prop: &RawProperty) -> Option<PropertyConstraint> {
 pub fn load_project_schema(project_root: &Path) -> Result<SchemaConfig> {
     let folders = discover(project_root)?;
     Ok(schema_config(&folders))
+}
+
+pub(crate) type PropertyFilter = hyalo_core::filter::PropertyFilter;
+
+pub(crate) fn expand_default(raw: &str) -> String {
+    hyalo_core::schema::expand_default(raw)
+}
+
+pub(crate) fn parse_required_section(section: &str) -> Result<(u8, String)> {
+    hyalo_core::schema::parse_required_section_entry(section).map_err(Error::Schema)
+}
+
+pub(crate) fn render_filename(
+    root: &Path,
+    folder: &TypeFolder,
+    values: &BTreeMap<String, PropertyValue>,
+) -> Result<String> {
+    let template = folder
+        .schema
+        .filename
+        .clone()
+        .unwrap_or_else(|| "{slug}.md".to_string());
+    hyalo_core::filename_template::FilenameTemplate::parse(&template)
+        .map_err(|error| Error::Invalid(format!("invalid filename template: {error}")))?;
+    let title = values.get("title").map(PropertyValue::display_value);
+    let slug = values
+        .get("slug")
+        .map(PropertyValue::display_value)
+        .filter(|slug| !slug.is_empty())
+        .or_else(|| title.as_deref().map(slugify))
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or_else(|| "untitled".to_string());
+    let date = expand_default("$today");
+    let n = next_sequence(root, &folder.dir, &template)?;
+    let mut rendered = template.replace("{slug}", &slug).replace("{date}", &date);
+    while let Some(start) = rendered.find("{n") {
+        let Some(end) = rendered[start..].find('}') else {
+            break;
+        };
+        let spec = &rendered[start + 2..start + end];
+        let width = spec
+            .strip_prefix(":0")
+            .and_then(|width| width.parse::<usize>().ok())
+            .unwrap_or(0);
+        let number = if width == 0 {
+            n.to_string()
+        } else {
+            format!("{n:0width$}")
+        };
+        rendered.replace_range(start..start + end + 1, &number);
+    }
+    if rendered.contains('{') || rendered.contains('}') {
+        return Err(Error::Invalid(format!(
+            "unresolved filename placeholder in `{template}`"
+        )));
+    }
+    Ok(rendered)
+}
+
+fn next_sequence(root: &Path, folder: &str, template: &str) -> Result<usize> {
+    if !template.contains("{n") {
+        return Ok(1);
+    }
+    let mut parts: Vec<&str> = template.split('/').collect();
+    let file_template = parts.pop().unwrap_or(template);
+    let scan = if parts.is_empty() {
+        root.join(folder)
+    } else {
+        root.join(folder).join(parts.join("/"))
+    };
+    if !scan.exists() {
+        return Ok(1);
+    }
+    let mut max = 0usize;
+    for entry in std::fs::read_dir(&scan).map_err(|e| Error::io(&scan, e))? {
+        let entry = entry.map_err(|e| Error::io(&scan, e))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(number) = sequence_in_filename(&name, file_template) {
+            max = max.max(number);
+        }
+    }
+    Ok(max + 1)
+}
+
+fn sequence_in_filename(name: &str, template: &str) -> Option<usize> {
+    fn matches(pattern: &[u8], text: &[u8], number: &mut Option<usize>) -> bool {
+        if pattern.is_empty() {
+            return text.is_empty();
+        }
+        if pattern[0] != b'{' {
+            return !text.is_empty()
+                && pattern[0] == text[0]
+                && matches(&pattern[1..], &text[1..], number);
+        }
+        let Some(close) = pattern.iter().position(|byte| *byte == b'}') else {
+            return false;
+        };
+        let Ok(token) = std::str::from_utf8(&pattern[1..close]) else {
+            return false;
+        };
+        let rest = &pattern[close + 1..];
+        if token == "n" || token.starts_with("n:0") {
+            let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            if digits == 0 {
+                return false;
+            }
+            let Ok(parsed) = std::str::from_utf8(&text[..digits]).unwrap_or("").parse() else {
+                return false;
+            };
+            let previous = number.replace(parsed);
+            if matches(rest, &text[digits..], number) {
+                return true;
+            }
+            *number = previous;
+            return false;
+        }
+        let (allowed, minimum): (fn(u8) -> bool, usize) = match token {
+            "slug" => (
+                |byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_',
+                1,
+            ),
+            "date" => (|byte| byte.is_ascii_digit() || byte == b'-', 4),
+            _ => return false,
+        };
+        let length = text.iter().take_while(|byte| allowed(**byte)).count();
+        length >= minimum && matches(rest, &text[length..], number)
+    }
+    let mut number = None;
+    if matches(template.as_bytes(), name.as_bytes(), &mut number) {
+        number
+    } else {
+        None
+    }
+}
+
+fn slugify(value: &str) -> String {
+    let mut slug = String::new();
+    let mut dash = false;
+    for character in value.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character);
+            dash = false;
+        } else if !dash && !slug.is_empty() {
+            slug.push('-');
+            dash = true;
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
+pub(crate) fn parse_property_filters(raws: &[String]) -> Result<Vec<PropertyFilter>> {
+    raws.iter()
+        .map(|raw| {
+            hyalo_core::filter::parse_property_filter(raw)
+                .map_err(|error| Error::Invalid(format!("invalid property filter `{raw}`: {error}")))
+        })
+        .collect()
+}
+
+pub(crate) fn matches_property_filters(
+    props: &IndexMap<String, serde_json::Value>,
+    filters: &[PropertyFilter],
+    tags: &[String],
+) -> bool {
+    hyalo_core::filter::matches_frontmatter_filters(props, filters, tags)
 }

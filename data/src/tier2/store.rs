@@ -20,6 +20,14 @@ use crate::types::{DocPath, ProjectLayout};
 
 use super::doc::LoroDocument;
 
+/// Orphaned CRDT files and stale temp artifacts found under `.hirn/docs/`.
+#[derive(Debug, Default)]
+pub(crate) struct StorageAudit {
+    pub(crate) orphaned_loro: Vec<String>,
+    pub(crate) orphaned_deltas: Vec<String>,
+    pub(crate) stale_temp_files: Vec<String>,
+}
+
 /// Loads and saves per-document Loro state.
 pub struct LoroStore {
     layout: ProjectLayout,
@@ -81,21 +89,8 @@ impl LoroStore {
         }
 
         if !path.exists() {
-            let bytes = document.export_snapshot()?;
             let folded = document.loaded_deltas();
-            write_atomic(&path, &bytes)?;
-            // Only remove deltas this process actually replayed into the
-            // snapshot. A concurrent writer's delta was never in `folded`, so
-            // it survives and merges on the next load.
-            for delta in folded {
-                match std::fs::remove_file(&delta) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(Error::io(&delta, error)),
-                }
-            }
-            document.clear_loaded_deltas();
-            document.mark_saved();
+            write_snapshot_and_prune(&path, document, folded)?;
             return Ok(());
         }
 
@@ -184,17 +179,7 @@ impl LoroStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
-        let bytes = document.export_snapshot()?;
-        write_atomic(&path, &bytes)?;
-        for delta in folded {
-            match std::fs::remove_file(&delta) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(Error::io(&delta, error)),
-            }
-        }
-        document.clear_loaded_deltas();
-        document.mark_saved();
+        write_snapshot_and_prune(&path, &document, folded)?;
         Ok(true)
     }
 
@@ -240,19 +225,49 @@ impl LoroStore {
         Ok(())
     }
 
-    fn new_delta_path(&self, doc: &DocPath) -> PathBuf {
-        let base = self.path_for(doc);
-        let mut counter = 0usize;
-        loop {
-            let candidate =
-                base.with_extension(format!("loro.{counter}.{}.delta", nanoid::nanoid!(8)));
-            // `create_new` at write time is the real guard; this keeps the
-            // common case from even attempting a collision.
-            if !candidate.exists() {
-                return candidate;
-            }
-            counter += 1;
+    /// Scan `.hirn/docs/` for orphaned `.loro` snapshots, orphaned deltas, and stale temp files.
+    pub(crate) fn audit(&self, root: &Path) -> Result<StorageAudit> {
+        let mut out = StorageAudit::default();
+        let docs_dir = self.layout.docs_dir();
+        if !docs_dir.exists() {
+            return Ok(out);
         }
+        let mut stack = vec![docs_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(|e| Error::io(&dir, e))? {
+                let entry = entry.map_err(|e| Error::io(&dir, e))?;
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".tmp") {
+                    out.stale_temp_files.push(path.display().to_string());
+                } else if name.ends_with(".delta") {
+                    let base = name.split(".loro.").next().unwrap_or(&name);
+                    let parent = path.parent().unwrap_or(Path::new(""));
+                    if !parent.join(format!("{base}.loro")).exists() {
+                        out.orphaned_deltas.push(path.display().to_string());
+                    }
+                } else if let Some(stem) = name.strip_suffix(".loro") {
+                    let parent = path.parent().unwrap_or(Path::new(""));
+                    let relative = parent
+                        .strip_prefix(&docs_dir)
+                        .map(|relative| relative.join(stem))
+                        .unwrap_or_else(|_| Path::new(stem).to_path_buf());
+                    if !root.join(relative).exists() {
+                        out.orphaned_loro.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn new_delta_path(&self, doc: &DocPath) -> PathBuf {
+        self.path_for(doc)
+            .with_extension(format!("loro.{}.delta", nanoid::nanoid!(8)))
     }
 
     fn delta_paths(&self, doc: &DocPath) -> Result<Vec<PathBuf>> {
@@ -275,23 +290,31 @@ impl LoroStore {
                 deltas.push(entry.path());
             }
         }
-        deltas.sort_by_key(|path| delta_sequence(path));
+        deltas.sort();
         Ok(deltas)
     }
 }
 
-/// Sequence number embedded in a `*.loro.<n>.<id>.delta` filename.
-fn delta_sequence(path: &Path) -> usize {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| {
-            name.strip_suffix(".delta")?
-                .rsplit('.')
-                .nth(1)?
-                .parse()
-                .ok()
-        })
-        .unwrap_or(0)
+/// Write a fresh snapshot and remove only the deltas this process replayed into
+/// it. Any delta written concurrently by another process survives and merges on
+/// the next load.
+fn write_snapshot_and_prune(
+    path: &Path,
+    document: &LoroDocument,
+    folded: Vec<PathBuf>,
+) -> Result<()> {
+    let bytes = document.export_snapshot()?;
+    write_atomic(path, &bytes)?;
+    for delta in folded {
+        match std::fs::remove_file(&delta) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io(&delta, error)),
+        }
+    }
+    document.clear_loaded_deltas();
+    document.mark_saved();
+    Ok(())
 }
 
 /// Write bytes to `path` through a uniquely named temporary file, fsync and

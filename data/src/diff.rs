@@ -176,8 +176,3 @@ pub fn diff_blocks(old: &[String], new: &[String]) -> Vec<BlockOp> {
     }
     ops
 }
-
-/// Whether the diff is empty, i.e. the projection and the file agree.
-pub fn is_noop(ops: &[BlockOp]) -> bool {
-    ops.is_empty()
-}

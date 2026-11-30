@@ -42,11 +42,6 @@ pub enum FileEventKind {
 /// External change debounce.
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
 
-/// The watch debounce interval.
-pub fn debounce_interval() -> Duration {
-    DEBOUNCE
-}
-
 /// Hash of the bytes this process last wrote to a path.
 ///
 /// The watcher compares every incoming change against this so its own
@@ -220,6 +215,6 @@ fn is_ignored(root: &Path, path: &Path) -> bool {
     };
     relative.components().any(|component| {
         let name = component.as_os_str().to_string_lossy();
-        name == ".hirn" || name == ".git" || name == "target" || name == "node_modules"
+        crate::types::is_ignored_dir(&name)
     })
 }

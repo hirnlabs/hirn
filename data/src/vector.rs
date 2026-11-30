@@ -33,6 +33,13 @@ pub struct VectorHit {
     pub distance: f32,
 }
 
+/// `blake3` of a chunk's text, hex-encoded.
+pub fn chunk_hash(text: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(text.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Store and search block embeddings.
 pub trait VectorIndex: Send + Sync {
     /// Replace the chunks of one document. Chunks whose `blake3` content hash

@@ -17,13 +17,18 @@ pub const FRONTMATTER: &str = "frontmatter";
 /// Root container holding the block list.
 pub const BLOCKS: &str = "blocks";
 
+#[derive(Default)]
+struct JournalState {
+    deltas: Vec<PathBuf>,
+    /// Version already covered by the snapshot or the last delta this process
+    /// wrote. New deltas export only operations after this point.
+    saved_version: loro::VersionVector,
+}
+
 /// A document's Loro state.
 pub struct LoroDocument {
     doc: LoroDoc,
-    loaded_deltas: Mutex<Vec<PathBuf>>,
-    /// Version already covered by the snapshot or the last delta this process
-    /// wrote. New deltas export only operations after this point.
-    saved_version: Mutex<loro::VersionVector>,
+    journal: Mutex<JournalState>,
 }
 
 impl LoroDocument {
@@ -31,38 +36,37 @@ impl LoroDocument {
     pub fn new() -> Self {
         Self {
             doc: LoroDoc::new(),
-            loaded_deltas: Mutex::new(Vec::new()),
-            saved_version: Mutex::new(loro::VersionVector::default()),
+            journal: Mutex::new(JournalState::default()),
         }
     }
 
     /// Version covered by the snapshot or the last delta this process wrote.
     pub(crate) fn saved_version(&self) -> loro::VersionVector {
-        self.saved_version
+        self.journal
             .lock()
-            .map(|version| version.clone())
+            .map(|journal| journal.saved_version.clone())
             .unwrap_or_default()
     }
 
     /// Mark the current version as persisted.
     pub(crate) fn mark_saved(&self) {
-        if let Ok(mut saved) = self.saved_version.lock() {
-            *saved = self.doc.oplog_vv();
+        if let Ok(mut journal) = self.journal.lock() {
+            journal.saved_version = self.doc.oplog_vv();
         }
     }
 
     /// Record which delta files were replayed into this document.
     pub(crate) fn set_loaded_deltas(&self, paths: Vec<PathBuf>) {
-        if let Ok(mut loaded) = self.loaded_deltas.lock() {
-            *loaded = paths;
+        if let Ok(mut journal) = self.journal.lock() {
+            journal.deltas = paths;
         }
     }
 
     /// The deltas replayed into this document since it was loaded.
     pub(crate) fn loaded_deltas(&self) -> Vec<PathBuf> {
-        self.loaded_deltas
+        self.journal
             .lock()
-            .map(|loaded| loaded.clone())
+            .map(|journal| journal.deltas.clone())
             .unwrap_or_default()
     }
 
@@ -73,15 +77,15 @@ impl LoroDocument {
 
     /// Remember a delta this process just appended.
     pub(crate) fn remember_loaded_delta(&self, path: PathBuf) {
-        if let Ok(mut loaded) = self.loaded_deltas.lock() {
-            loaded.push(path);
+        if let Ok(mut journal) = self.journal.lock() {
+            journal.deltas.push(path);
         }
     }
 
     /// Forget folded deltas after compaction.
     pub(crate) fn clear_loaded_deltas(&self) {
-        if let Ok(mut loaded) = self.loaded_deltas.lock() {
-            loaded.clear();
+        if let Ok(mut journal) = self.journal.lock() {
+            journal.deltas.clear();
         }
     }
 
@@ -99,8 +103,10 @@ impl LoroDocument {
         let saved_version = doc.oplog_vv();
         Ok(Self {
             doc,
-            loaded_deltas: Mutex::new(Vec::new()),
-            saved_version: Mutex::new(saved_version),
+            journal: Mutex::new(JournalState {
+                deltas: Vec::new(),
+                saved_version,
+            }),
         })
     }
 
@@ -143,11 +149,7 @@ impl LoroDocument {
 
     /// Append a block and return its id.
     pub fn append_block(&self, kind: BlockKind, text: &str) -> Result<BlockId> {
-        let block = Block::new(BlockId::generate(), kind, text);
-        let blocks = self.blocks();
-        push_block(&blocks, &block)?;
-        self.doc.commit();
-        Ok(block.id)
+        self.insert_block_at(self.blocks().len(), kind, text)
     }
 
     /// Insert a block with an existing id and metadata at `index`.
@@ -200,6 +202,54 @@ impl LoroDocument {
         Ok(())
     }
 
+    /// Update an existing block's kind, text, and metadata in place.
+    pub(crate) fn update_block_at(&self, index: usize, block: &Block) -> Result<()> {
+        let map = block_map_at(&self.blocks(), index)?;
+        let current_kind = match map.get("kind") {
+            Some(ValueOrContainer::Value(LoroValue::String(s))) => Some(s.as_str().to_string()),
+            _ => None,
+        };
+        if current_kind.as_deref() != Some(block.kind.as_str()) {
+            map.insert("kind", block.kind.as_str())?;
+        }
+        let text_container = text_container_in(&map, index)?;
+        replace_text(&text_container, &block.text)?;
+
+        match (map.get("meta"), block.meta.is_empty()) {
+            (Some(_), true) => {
+                map.delete("meta")?;
+            }
+            (Some(ValueOrContainer::Container(container)), false) => {
+                let meta = container
+                    .into_map()
+                    .map_err(|_| Error::Loro(format!("block at {index} meta is not a map")))?;
+                let existing_keys: Vec<String> = meta.keys().map(|k| k.to_string()).collect();
+                for key in existing_keys {
+                    if !block.meta.contains_key(&key) {
+                        meta.delete(&key)?;
+                    }
+                }
+                for (key, value) in &block.meta {
+                    let target = loro_value(&PropertyValue::from_json(value));
+                    let same = matches!(meta.get(key), Some(ValueOrContainer::Value(v)) if v == target);
+                    if !same {
+                        meta.insert(key, target)?;
+                    }
+                }
+            }
+            (_, false) => {
+                let meta = LoroMap::new();
+                for (key, value) in &block.meta {
+                    meta.insert(key, loro_value(&PropertyValue::from_json(value)))?;
+                }
+                map.insert_container("meta", meta)?;
+            }
+            (None, true) => {}
+        }
+        self.doc.commit();
+        Ok(())
+    }
+
     /// Move a block from one position to another.
     pub fn move_block(&self, from: usize, to: usize) -> Result<()> {
         self.blocks().mov(from, to)?;
@@ -209,13 +259,9 @@ impl LoroDocument {
 
     /// Delete a block by id.
     pub fn delete_block(&self, id: &BlockId) -> Result<()> {
-        let blocks = self.blocks();
-        let Some(index) = index_of(&blocks, id)? else {
-            return Err(Error::NotFound(format!("block {id}")));
-        };
-        blocks.delete(index, 1)?;
-        self.doc.commit();
-        Ok(())
+        let index =
+            index_of(&self.blocks(), id)?.ok_or_else(|| Error::NotFound(format!("block {id}")))?;
+        self.delete_block_at(index)
     }
 
     /// Set a frontmatter property.
@@ -234,12 +280,9 @@ impl LoroDocument {
 
     /// Set a block's text, replacing whatever it held.
     pub fn set_block_text(&self, id: &BlockId, text: &str) -> Result<()> {
-        let blocks = self.blocks();
-        let index = index_of(&blocks, id)?.ok_or_else(|| Error::NotFound(format!("block {id}")))?;
-        let text_container = text_container_at(&blocks, index)?;
-        replace_text(&text_container, text)?;
-        self.doc.commit();
-        Ok(())
+        let index =
+            index_of(&self.blocks(), id)?.ok_or_else(|| Error::NotFound(format!("block {id}")))?;
+        self.set_block_text_at(index, text)
     }
 
     /// Export the full state as a compact snapshot, preserving the version
@@ -324,14 +367,16 @@ fn push_block(blocks: &LoroMovableList, block: &Block) -> LoroResult<()> {
     Ok(())
 }
 
-/// The `text` Loro container of the block at `index`.
-fn text_container_at(blocks: &LoroMovableList, index: usize) -> Result<LoroText> {
+fn block_map_at(blocks: &LoroMovableList, index: usize) -> Result<LoroMap> {
     let Some(ValueOrContainer::Container(container)) = blocks.get(index) else {
         return Err(Error::NotFound(format!("block at {index}")));
     };
-    let map = container
+    container
         .into_map()
-        .map_err(|_| Error::Loro(format!("block at {index} is not a map")))?;
+        .map_err(|_| Error::Loro(format!("block at {index} is not a map")))
+}
+
+fn text_container_in(map: &LoroMap, index: usize) -> Result<LoroText> {
     map.get(Block::TEXT_KEY)
         .and_then(|value| match value {
             ValueOrContainer::Container(container) => container.into_text().ok(),
@@ -340,17 +385,39 @@ fn text_container_at(blocks: &LoroMovableList, index: usize) -> Result<LoroText>
         .ok_or_else(|| Error::Loro(format!("block at {index} has no text container")))
 }
 
+/// The `text` Loro container of the block at `index`.
+fn text_container_at(blocks: &LoroMovableList, index: usize) -> Result<LoroText> {
+    let map = block_map_at(blocks, index)?;
+    text_container_in(&map, index)
+}
+
 fn replace_text(text: &LoroText, replacement: &str) -> Result<()> {
     let current = text.to_string();
     if current == replacement {
         return Ok(());
     }
-    let len = current.chars().count();
-    if len > 0 {
-        text.delete(0, len)?;
+    let old_chars: Vec<char> = current.chars().collect();
+    let new_chars: Vec<char> = replacement.chars().collect();
+    let prefix = old_chars
+        .iter()
+        .zip(&new_chars)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_suffix = (old_chars.len() - prefix).min(new_chars.len() - prefix);
+    let suffix = old_chars[prefix..]
+        .iter()
+        .rev()
+        .zip(new_chars[prefix..].iter().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let del_len = old_chars.len() - prefix - suffix;
+    if del_len > 0 {
+        text.delete(prefix, del_len)?;
     }
-    if !replacement.is_empty() {
-        text.insert(0, replacement)?;
+    let ins: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
+    if !ins.is_empty() {
+        text.insert(prefix, &ins)?;
     }
     Ok(())
 }

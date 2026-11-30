@@ -17,7 +17,7 @@ use crate::tier2::{FileEvent, FileEventKind, LoroDocument, LoroStore};
 use crate::tier3::IndexDb;
 use crate::tier3::graph::GraphIndex;
 use crate::tier3::schema::TypeFolder;
-use crate::types::{DocPath, NodeHandle, ProjectLayout, TypeName};
+use crate::types::{DocPath, NodeHandle, TypeName};
 
 /// A document as the API hands it out.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,7 +57,7 @@ pub struct DataBackend {
     pub(crate) store: LoroStore,
     pub(crate) index: IndexDb,
     pub(crate) graph: Option<GraphIndex>,
-    pub(crate) types: HashMap<String, TypeName>,
+    pub(crate) folders: Vec<TypeFolder>,
     pub(crate) open: HashMap<DocPath, LoroDocument>,
     pub(crate) watcher: Option<Watcher>,
     pub(crate) echo: EchoGuard,
@@ -73,9 +73,9 @@ impl DataBackend {
     /// discovers type folders and regenerates the typed views.
     pub fn open(project_root: impl AsRef<Path>) -> Result<Self> {
         let root = project_root.as_ref().to_path_buf();
-        let schema = crate::tier1::schema::load_project_schema(&root)?;
+        let folders = crate::tier1::schema::discover(&root)?;
+        let schema = crate::tier1::schema::schema_config(&folders);
         let mut index = IndexDb::open(&root)?;
-        let folders = crate::tier3::schema::discover(&root)?;
         index.regenerate_views(&folders)?;
         let graph = match GraphIndex::try_open(&root) {
             Ok(graph) => {
@@ -85,7 +85,7 @@ impl DataBackend {
             // Another process may hold Grafeo's exclusive file lock. CRDT and
             // SQLite writes can proceed; graph work retries lazily on the next
             // derivation and can be rebuilt later.
-            Err(error) if is_graph_lock(&error) => None,
+            Err(Error::GraphLocked(_)) => None,
             Err(error) => return Err(error),
         };
         Ok(Self {
@@ -93,10 +93,7 @@ impl DataBackend {
             projection: HyaloProjection::with_schema(schema),
             index,
             graph,
-            types: folders
-                .iter()
-                .map(|TypeFolder { dir, name, .. }| (dir.clone(), name.clone()))
-                .collect(),
+            folders,
             open: HashMap::new(),
             watcher: None,
             echo: EchoGuard::default(),
@@ -149,9 +146,52 @@ impl DataBackend {
         self.graph.as_mut()
     }
 
+    pub(crate) fn folder_for_type(&self, name: &str) -> Option<&TypeFolder> {
+        self.folders
+            .iter()
+            .find(|folder| folder.name.as_str() == name)
+    }
+
+    pub(crate) fn folder_for_dir(&self, dir: &str) -> Option<&TypeFolder> {
+        self.folders.iter().find(|folder| folder.dir == dir)
+    }
+
+    pub(crate) fn resolve_folder_for_type(&self, name: &str) -> Result<TypeFolder> {
+        if let Some(folder) = self.folder_for_type(name) {
+            return Ok(folder.clone());
+        }
+        crate::tier1::schema::discover(&self.root)?
+            .into_iter()
+            .find(|folder| folder.name.as_str() == name)
+            .ok_or_else(|| Error::NotFound(format!("type folder `{name}`")))
+    }
+
+    pub(crate) fn resolve_folder_for_dir(&self, dir: &str) -> Option<TypeFolder> {
+        self.folder_for_dir(dir).cloned().or_else(|| {
+            (!dir.is_empty() && self.root.join(dir).join("schema.toml").is_file())
+                .then(|| TypeFolder::load(&self.root, dir).ok())
+                .flatten()
+        })
+    }
+
+    pub(crate) fn create_document(
+        &mut self,
+        path: &DocPath,
+        snapshot: &DocumentSnapshot,
+    ) -> Result<()> {
+        let document = LoroDocument::from_snapshot(snapshot)?;
+        self.open.insert(path.clone(), document);
+        // Render, persist the CRDT snapshot and derive the indices through the
+        // same path as every other mutation.
+        self.persist(path)?;
+        self.release(path);
+        Ok(())
+    }
+
     /// The type name for a document, from its folder's `schema.toml`.
     pub fn type_for(&self, doc: &DocPath) -> Option<TypeName> {
-        self.types.get(doc.parent_dir()).cloned()
+        self.folder_for_dir(doc.parent_dir())
+            .map(|folder| folder.name.clone())
     }
 
     /// The watcher's debounce, so a host can align its own timers with it.
@@ -311,6 +351,11 @@ impl DataBackend {
         self.derive(doc, type_name.as_ref(), &snapshot)
     }
 
+    /// Whether `doc` is already present in the derived index.
+    pub fn is_indexed(&self, doc: &DocPath) -> Result<bool> {
+        self.index.has_document(doc)
+    }
+
     /// Apply an external Markdown edit for maintenance.
     ///
     /// A document that already has CRDT state is merged through Loro so an
@@ -320,12 +365,21 @@ impl DataBackend {
     /// Returns `true` when Loro was used. The caller owns the result and should
     /// call [`Self::release`] after logging or inspecting the doc.
     pub fn index_external_edit(&mut self, doc: &DocPath, source: &str) -> Result<bool> {
+        Ok(self.index_external_edit_ops(doc, source)?.is_some())
+    }
+
+    /// Apply an external Markdown edit for maintenance, returning the block-level
+    /// CRDT diff ops when Loro was used (`None` for cold documents).
+    pub fn index_external_edit_ops(
+        &mut self,
+        doc: &DocPath,
+        source: &str,
+    ) -> Result<Option<Vec<crate::tier1::diff::BlockOp>>> {
         if self.open.contains_key(doc) || self.store.has_state(doc)? {
-            self.apply_external_edit(doc, source)?;
-            Ok(true)
+            Ok(Some(self.apply_external_edit_ops(doc, source)?))
         } else {
             self.index_source(doc, source)?;
-            Ok(false)
+            Ok(None)
         }
     }
 
@@ -339,9 +393,6 @@ impl DataBackend {
     }
 
     /// Write the Markdown file for an open document and re-derive its indices.
-    ///
-    /// Uses the streaming writer: only the blocks that changed since the last
-    /// projection are rewritten, so an editor's cursor and undo history survive.
     pub fn flush(&mut self, doc: &DocPath) -> Result<()> {
         self.persist(doc)
     }
@@ -352,6 +403,15 @@ impl DataBackend {
     /// untouched, and the graph is only re-extracted when the property could
     /// carry a link. This is the hot path for `data.mutate { op: "set" }`.
     pub fn flush_frontmatter(&mut self, doc: &DocPath) -> Result<()> {
+        self.persist_with(doc, true)
+    }
+
+    /// Write the file, the Loro state and the derived indices for one document.
+    pub(crate) fn persist(&mut self, doc: &DocPath) -> Result<()> {
+        self.persist_with(doc, false)
+    }
+
+    fn persist_with(&mut self, doc: &DocPath, frontmatter_only: bool) -> Result<()> {
         // Two processes can save deltas while this one is deriving. Re-check
         // after the index write and re-apply the merged state instead of
         // letting the last writer drop the other process's properties.
@@ -363,49 +423,25 @@ impl DataBackend {
             }
             let snapshot = self.snapshot_of(doc)?;
             let type_name = self.resolve_type(doc, &snapshot);
-            self.index
-                .update_frontmatter(doc, type_name.as_ref(), &snapshot.frontmatter)?;
-            // Re-extract even when the new frontmatter has no links: that is how
-            // removed links, a cleared title, or a changed type reach the graph.
-            let links = crate::tier1::links::document_links(&snapshot);
-            let title = snapshot.string_property("title");
-            if let Some(graph) = self.graph_mut_optional() {
-                graph.reindex_document(
-                    doc,
-                    type_name.as_ref(),
-                    title.as_deref(),
-                    &snapshot.blocks,
-                    &links,
-                )?;
+            if frontmatter_only {
+                let path = doc.to_fs_path(&self.root);
+                if path.exists() {
+                    self.index.update_frontmatter_with_file(
+                        doc,
+                        type_name.as_ref(),
+                        &snapshot.frontmatter,
+                        &path,
+                    )?;
+                } else {
+                    self.index
+                        .upsert_document(doc, type_name.as_ref(), &snapshot.frontmatter)?;
+                }
+                // Re-extract even when the new frontmatter has no links: that is how
+                // removed links, a cleared title, or a changed type reach the graph.
+                self.reindex_graph(doc, type_name.as_ref(), &snapshot)?;
+            } else {
+                self.derive(doc, type_name.as_ref(), &snapshot)?;
             }
-            let path = doc.to_fs_path(&self.root);
-            if path.exists() {
-                self.index.record_file(doc, &path)?;
-            }
-            if self.merge_remote(doc)? {
-                continue;
-            }
-            return Ok(());
-        }
-        Err(Error::Loro(
-            "concurrent writes kept changing the document; retry".into(),
-        ))
-    }
-
-    /// Write the file, the Loro state and the derived indices for one document.
-    pub(crate) fn persist(&mut self, doc: &DocPath) -> Result<()> {
-        for _ in 0..4 {
-            let snapshot = self.snapshot_of(doc)?;
-            self.write_file(doc, &snapshot)?;
-            // Another process may have appended a delta while this one was
-            // mutating. Fold it in before deriving so the index reflects the
-            // merged CRDT state, not just this process's view.
-            if self.merge_remote(doc)? {
-                continue;
-            }
-            let snapshot = self.snapshot_of(doc)?;
-            let type_name = self.resolve_type(doc, &snapshot);
-            self.derive(doc, type_name.as_ref(), &snapshot)?;
             if self.merge_remote(doc)? {
                 continue;
             }
@@ -421,10 +457,7 @@ impl DataBackend {
     /// on disk, so this only adds remote operations.
     fn merge_remote(&mut self, doc: &DocPath) -> Result<bool> {
         let merged = self.store.load(doc)?;
-        let current = self
-            .open
-            .get(doc)
-            .ok_or_else(|| Error::NotFound(doc.to_string()))?;
+        let current = self.open_doc(doc)?;
         if current.version_vector() == merged.version_vector() {
             return Ok(false);
         }
@@ -446,10 +479,7 @@ impl DataBackend {
         )?;
         self.echo.expect(&path, &contents);
         self.projected.insert(doc.clone(), contents);
-        let document = self
-            .open
-            .get(doc)
-            .ok_or_else(|| Error::NotFound(doc.to_string()))?;
+        let document = self.open_doc(doc)?;
         self.store.save(doc, document)?;
         Ok(())
     }
@@ -475,40 +505,42 @@ impl DataBackend {
 
     /// Apply an external Markdown edit to an open or persisted document.
     pub fn apply_external_edit(&mut self, doc: &DocPath, source: &str) -> Result<()> {
+        self.apply_external_edit_ops(doc, source).map(|_| ())
+    }
+
+    /// Apply an external Markdown edit to an open or persisted document and
+    /// return the block-level diff ops detected against the previous state.
+    pub fn apply_external_edit_ops(
+        &mut self,
+        doc: &DocPath,
+        source: &str,
+    ) -> Result<Vec<crate::tier1::diff::BlockOp>> {
         self.load(doc)?;
         let previous = self.projected.get(doc).cloned();
-        let snapshot = {
-            let document = self
-                .open
-                .get(doc)
-                .ok_or_else(|| Error::NotFound(doc.to_string()))?;
-            crate::tier2::writeback::apply_external_edit(document, &self.projection, doc, source)?;
-            document.snapshot()?
+        let (ops, snapshot) = {
+            let document = self.open_doc(doc)?;
+            let ops = crate::tier2::writeback::apply_external_edit_with_base(
+                document,
+                &self.projection,
+                doc,
+                previous.as_deref(),
+                source,
+            )?;
+            (ops, document.snapshot()?)
         };
-        // The file the editor wrote is now the base for the next patch, unless
-        // the merge changed more than the editor did.
-        let merged = self.projection.render(doc, &snapshot, &[])?;
-        self.projected.insert(
-            doc.clone(),
-            if previous.as_deref() == Some(source) {
-                source.to_string()
-            } else {
-                merged
-            },
-        );
+        // Keep `projected` equal to what is currently on disk so another
+        // external edit before `flush` still has the right three-way base.
+        self.projected.insert(doc.clone(), source.to_string());
         let type_name = self.resolve_type(doc, &snapshot);
         self.derive(doc, type_name.as_ref(), &snapshot)?;
-        let document = self
-            .open
-            .get(doc)
-            .ok_or_else(|| Error::NotFound(doc.to_string()))?;
+        let document = self.open_doc(doc)?;
         self.store.save(doc, document)?;
         if self.merge_remote(doc)? {
             let snapshot = self.snapshot_of(doc)?;
             let type_name = self.resolve_type(doc, &snapshot);
             self.derive(doc, type_name.as_ref(), &snapshot)?;
         }
-        Ok(())
+        Ok(ops)
     }
 
     /// Move a document to a new path, keeping its block ids and updating every
@@ -522,27 +554,16 @@ impl DataBackend {
     /// Returns the violations the document still has against the target
     /// folder's schema; they are reported, not enforced.
     pub fn change_type(&mut self, doc: &DocPath, target: &TypeName) -> Result<Vec<String>> {
+        let folder = self.resolve_folder_for_type(target.as_str())?;
         let to = self.path_in_type(doc, target)?;
-
-        let loaded = self.load(doc)?;
-        let violations = self
-            .projection
-            .schema
-            .as_ref()
-            .map(|schema| {
-                crate::tier1::validate_for_type(schema, &to, &loaded.snapshot, target.as_str())
-            })
-            .unwrap_or_default();
         self.move_document(doc, &to, Some(target.clone()))?;
-        Ok(violations)
+        let target_schema = crate::tier1::schema::schema_config(&[folder]);
+        crate::tier1::lint::schema_violations(&to.to_fs_path(&self.root), &to, &target_schema)
     }
 
     /// Where a document would live inside a type folder.
     pub fn path_in_type(&self, doc: &DocPath, target: &TypeName) -> Result<DocPath> {
-        let folder = crate::tier3::schema::discover(&self.root)?
-            .into_iter()
-            .find(|folder| &folder.name == target)
-            .ok_or_else(|| Error::NotFound(format!("type folder `{target}`")))?;
+        let folder = self.resolve_folder_for_type(target.as_str())?;
         let file_name = doc.as_str().rsplit('/').next().unwrap_or(doc.as_str());
         Ok(DocPath::new(format!("{}/{file_name}", folder.dir)))
     }
@@ -576,9 +597,9 @@ impl DataBackend {
         self.open.clear();
         self.projected.clear();
 
-        let schema = crate::tier1::schema::load_project_schema(&self.root)?;
+        let folders = crate::tier1::schema::discover(&self.root)?;
+        let schema = crate::tier1::schema::schema_config(&folders);
         self.projection = HyaloProjection::with_schema(schema);
-        let folders = crate::tier3::schema::discover(&self.root)?;
         // Text rows are recomputable. Vector rows are keyed by content hash and
         // stay valid for unchanged chunks, so a rebuild must not wipe them.
         self.index.clear_derived()?;
@@ -586,18 +607,11 @@ impl DataBackend {
             graph.clear()?;
         }
         self.index.regenerate_views(&folders)?;
-        self.types = folders
-            .iter()
-            .map(|TypeFolder { dir, name, .. }| (dir.clone(), name.clone()))
-            .collect();
+        self.folders = folders;
 
         let mut count = 0;
         let mut live = std::collections::HashSet::new();
-        for path in markdown_files(&self.root)? {
-            let relative = path
-                .strip_prefix(&self.root)
-                .map_err(|e| Error::Invalid(e.to_string()))?;
-            let doc = DocPath::new(relative);
+        for doc in project_documents(&self.root)? {
             live.insert(doc.as_str().to_string());
             // Only documents that already have CRDT state are opened. A cold
             // file is parsed straight into Tier 3, so `init`/`rebuild` no
@@ -629,11 +643,7 @@ impl DataBackend {
     /// an ever-growing delta journal. It does not open or derive documents.
     pub fn compact_storage(&self) -> Result<usize> {
         let mut compacted = 0;
-        for path in markdown_files(&self.root)? {
-            let relative = path
-                .strip_prefix(&self.root)
-                .map_err(|e| Error::Invalid(e.to_string()))?;
-            let doc = DocPath::new(relative);
+        for doc in project_documents(&self.root)? {
             if self.store.needs_compaction(&doc)? && self.store.compact(&doc)? {
                 compacted += 1;
             }
@@ -693,6 +703,41 @@ impl DataBackend {
         self.index.search_full_text(query, limit)
     }
 
+    /// Vector similarity search against pre-computed embedding coordinates.
+    pub fn query_vectors(&self, query: &[f32], limit: usize) -> Result<Vec<crate::vector::VectorHit>> {
+        if query.len() != crate::vector::EMBEDDING_DIM {
+            return Err(Error::Invalid(format!(
+                "`vector` must have {} dimensions, got {}",
+                crate::vector::EMBEDDING_DIM,
+                query.len()
+            )));
+        }
+        Ok(crate::tier3::sqlite::search_vectors(&self.index, query, limit)?
+            .into_iter()
+            .map(|(doc, block, distance)| crate::vector::VectorHit {
+                handle: NodeHandle::block(doc, block),
+                distance,
+            })
+            .collect())
+    }
+
+    /// Vector similarity search by embedding a text query on demand.
+    pub fn query_vectors_text(
+        &self,
+        text: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::vector::VectorHit>> {
+        use crate::vector::VectorIndex;
+        let index = crate::tier3::vector::SqliteVectorIndex::open(self.index.clone())?;
+        let query = index.embed(text)?;
+        index.search(&query, limit)
+    }
+
+    /// Default write-back flush cadence between Loro edits and disk writes.
+    pub fn flush_interval(&self) -> Duration {
+        crate::tier2::flush_interval()
+    }
+
     /// Run a query against Tier 3: `sql` when it starts with `SELECT`/`WITH`,
     /// `graph` when it starts with `MATCH`.
     pub fn query(&self, request: &str) -> Result<Vec<serde_json::Value>> {
@@ -717,12 +762,15 @@ impl DataBackend {
         self.open.get(doc)
     }
 
-    /// The current snapshot of an open document.
-    pub fn snapshot_of(&self, doc: &DocPath) -> Result<DocumentSnapshot> {
+    pub(crate) fn open_doc(&self, doc: &DocPath) -> Result<&LoroDocument> {
         self.open
             .get(doc)
-            .ok_or_else(|| Error::NotFound(doc.to_string()))?
-            .snapshot()
+            .ok_or_else(|| Error::NotFound(doc.to_string()))
+    }
+
+    /// The current snapshot of an open document.
+    pub fn snapshot_of(&self, doc: &DocPath) -> Result<DocumentSnapshot> {
+        self.open_doc(doc)?.snapshot()
     }
 
     /// The file text the document was last written from.
@@ -801,6 +849,21 @@ impl DataBackend {
             .or_else(|| self.type_for(doc))
     }
 
+    pub(crate) fn check_move_paths(&self, from: &DocPath, to: &DocPath) -> Result<()> {
+        let from_path = from.to_fs_path(&self.root);
+        let to_path = to.to_fs_path(&self.root);
+        if !from_path.exists() {
+            return Err(Error::NotFound(from.to_string()));
+        }
+        if to_path.exists() {
+            return Err(Error::Invalid(format!(
+                "destination already exists: {}",
+                to.as_str()
+            )));
+        }
+        Ok(())
+    }
+
     /// Move a document and keep every tier consistent.
     pub(crate) fn move_document(
         &mut self,
@@ -808,25 +871,13 @@ impl DataBackend {
         to: &DocPath,
         new_type: Option<TypeName>,
     ) -> Result<()> {
+        self.check_move_paths(doc, to)?;
         let from_path = doc.to_fs_path(&self.root);
         let to_path = to.to_fs_path(&self.root);
-        if to_path.exists() {
-            return Err(Error::Invalid(format!(
-                "destination already exists: {}",
-                to.as_str()
-            )));
-        }
-        if !from_path.exists() {
-            return Err(Error::NotFound(doc.to_string()));
-        }
 
         if let Some(new_type) = &new_type {
             self.load(doc)?;
-            let document = self
-                .open
-                .get(doc)
-                .ok_or_else(|| Error::NotFound(doc.to_string()))?;
-            document.set_property(
+            self.open_doc(doc)?.set_property(
                 "type",
                 &crate::types::PropertyValue::String(new_type.as_str().into()),
             )?;
@@ -872,6 +923,15 @@ impl DataBackend {
         } else {
             self.index.derive_document(doc, type_name, snapshot)?;
         }
+        self.reindex_graph(doc, type_name, snapshot)
+    }
+
+    fn reindex_graph(
+        &mut self,
+        doc: &DocPath,
+        type_name: Option<&TypeName>,
+        snapshot: &DocumentSnapshot,
+    ) -> Result<()> {
         let links = crate::tier1::links::document_links(snapshot);
         let title = snapshot.string_property("title");
         if let Some(graph) = self.graph_mut_optional() {
@@ -879,11 +939,6 @@ impl DataBackend {
         }
         Ok(())
     }
-}
-
-/// Whether an error is Grafeo's exclusive-open lock rather than corruption.
-pub(crate) fn is_graph_lock(error: &Error) -> bool {
-    matches!(error, Error::GraphLocked(_))
 }
 
 /// Whether a query should go to the graph engine rather than SQLite.
@@ -911,12 +966,6 @@ fn snapshots_agree(left: &DocumentSnapshot, right: &DocumentSnapshot) -> bool {
         })
 }
 
-/// A projection plus its schema, for callers that only need parsing.
-pub fn projection_for(root: impl AsRef<Path>) -> Result<HyaloProjection> {
-    let schema = crate::tier1::schema::load_project_schema(root.as_ref())?;
-    Ok(HyaloProjection::with_schema(schema))
-}
-
 /// Every Markdown file under `root`, skipping hidden and generated directories.
 pub(crate) fn markdown_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
@@ -926,7 +975,7 @@ pub(crate) fn markdown_files(root: &Path) -> Result<Vec<PathBuf>> {
             let entry = entry.map_err(|e| Error::io(&dir, e))?;
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if is_ignored_dir(&name) {
+            if crate::types::is_ignored_dir(&name) {
                 continue;
             }
             if path.is_dir() {
@@ -940,12 +989,53 @@ pub(crate) fn markdown_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Directories no tier walks into.
-pub(crate) fn is_ignored_dir(name: &str) -> bool {
-    name.starts_with('.') || name == "target" || name == "node_modules"
+/// Every project-relative Markdown [`DocPath`] under `root`.
+pub(crate) fn project_documents(root: &Path) -> Result<Vec<DocPath>> {
+    markdown_files(root)?
+        .into_iter()
+        .map(|path| {
+            path.strip_prefix(root)
+                .map(DocPath::new)
+                .map_err(|e| Error::Invalid(e.to_string()))
+        })
+        .collect()
 }
 
-/// The project's `.hirn/` layout.
-pub fn layout(root: impl AsRef<Path>) -> ProjectLayout {
-    ProjectLayout::new(root.as_ref().to_path_buf())
+#[cfg(test)]
+mod tests {
+    use super::DataBackend;
+    use crate::types::DocPath;
+
+    #[test]
+    fn repeated_external_edits_before_flush_preserve_unflushed_loro_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes/doc.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "Block one.\n\nBlock two.\n").unwrap();
+
+        let mut backend = DataBackend::open(dir.path()).unwrap();
+        let doc = DocPath::new("notes/doc.md");
+        backend.load(&doc).unwrap();
+        backend
+            .open_doc(&doc)
+            .unwrap()
+            .set_block_text_at(0, "Block one (CRDT).")
+            .unwrap();
+
+        backend
+            .apply_external_edit(&doc, "Block one.\n\nBlock two (ext 1).\n")
+            .unwrap();
+        backend
+            .apply_external_edit(&doc, "Block one.\n\nBlock two (ext 2).\n")
+            .unwrap();
+
+        let texts: Vec<String> = backend
+            .snapshot_of(&doc)
+            .unwrap()
+            .blocks
+            .into_iter()
+            .map(|b| b.text)
+            .collect();
+        assert_eq!(texts, vec!["Block one (CRDT).", "Block two (ext 2)."]);
+    }
 }

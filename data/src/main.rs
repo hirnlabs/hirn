@@ -3,7 +3,7 @@
 //! Parsing and formatting live here. Every command calls a public `hirn-data`
 //! API so the desktop app, an agent and the SDK share the same behaviour.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -125,12 +125,9 @@ struct NewArgs {
 }
 
 #[derive(Debug, Args)]
-struct FindArgs {
+struct SelectorArgs {
     /// Boolean full-text query.
     query: Option<String>,
-    /// Hyalo property filter, e.g. `status=todo`, `priority>=3`, `!archived`.
-    #[arg(long = "property")]
-    properties: Vec<String>,
     /// Tag that must be present. Repeatable.
     #[arg(long)]
     tag: Vec<String>,
@@ -140,15 +137,39 @@ struct FindArgs {
     /// Glob against the project-relative path.
     #[arg(long)]
     glob: Option<String>,
-    /// Return document paths only.
-    #[arg(long)]
-    filenames_only: bool,
     /// Maximum hits (default 20).
     #[arg(long)]
     limit: Option<usize>,
     /// Return every hit.
     #[arg(long)]
     all: bool,
+}
+
+impl SelectorArgs {
+    fn to_find_query(&self, properties: Vec<String>, filenames_only: bool) -> FindQuery {
+        FindQuery {
+            text: self.query.clone(),
+            properties,
+            tags: self.tag.clone(),
+            type_name: self.type_name.clone(),
+            glob: self.glob.clone(),
+            limit: self.limit,
+            all: self.all,
+            filenames_only,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct FindArgs {
+    #[command(flatten)]
+    selector: SelectorArgs,
+    /// Hyalo property filter, e.g. `status=todo`, `priority>=3`, `!archived`.
+    #[arg(long = "property")]
+    properties: Vec<String>,
+    /// Return document paths only.
+    #[arg(long)]
+    filenames_only: bool,
 }
 
 #[derive(Debug, Args)]
@@ -172,26 +193,11 @@ struct SetArgs {
     /// Property update, `key=value`. Repeatable.
     #[arg(long = "property", required = true)]
     properties: Vec<String>,
-    /// Full-text selector.
-    query: Option<String>,
+    #[command(flatten)]
+    selector: SelectorArgs,
     /// Hyalo property selector, e.g. `status=todo` or `priority>=3`.
     #[arg(long = "where", alias = "property-selector")]
     selectors: Vec<String>,
-    /// Tag selector. Repeatable.
-    #[arg(long)]
-    tag: Vec<String>,
-    /// Type-folder selector.
-    #[arg(long = "type")]
-    type_name: Option<String>,
-    /// Glob selector against the project-relative path.
-    #[arg(long)]
-    glob: Option<String>,
-    /// Maximum selected documents.
-    #[arg(long)]
-    limit: Option<usize>,
-    /// Select every matching document.
-    #[arg(long)]
-    all: bool,
     /// Store the value as text instead of coercing it through the schema.
     #[arg(long)]
     string: bool,
@@ -252,7 +258,7 @@ struct WatchArgs {
     #[arg(long, default_value_t = 300)]
     debounce: u64,
     /// Flush cadence in milliseconds.
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = hirn_data::tier2::FLUSH_INTERVAL_MS)]
     flush_interval: u64,
     /// Idle maintenance interval in seconds.
     #[arg(long, default_value_t = 60)]
@@ -301,6 +307,7 @@ impl From<DataError> for CliError {
             | DataError::Schema(_)
             | DataError::NotFound(_)
             | DataError::Invalid(_)
+            | DataError::StaleIndex(_)
             | DataError::Rpc(_) => 1,
         };
         Self {
@@ -364,8 +371,13 @@ fn main() -> ExitCode {
         level: cli.log_level,
     };
     if cli.log_format != "text" {
-        output.json_error("only --log-format text is supported in v1");
-        return ExitCode::from(2);
+        let message = "only --log-format text is supported in v1";
+        if output.json {
+            output.json_error(message);
+        } else {
+            eprintln!("error: {message}");
+        }
+        return ExitCode::from(1);
     }
     match run(&cli, output, logger) {
         Ok(()) => ExitCode::SUCCESS,
@@ -508,11 +520,14 @@ fn cat(args: &CatArgs, cli: &Cli, output: Output) -> Result<(), CliError> {
 
 fn log_change(backend: &DataBackend, logger: Logger, op: &str, doc: &DocPath) {
     if let Some(document) = backend.document(doc) {
+        let blocks = document
+            .snapshot()
+            .map(|s| s.blocks.iter().map(|b| b.id.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default();
         logger.debug(format!(
-            "loro change op={op} doc={doc} blocks={} ops={} deltas={}",
-            document.blocks().len(),
-            document.oplog_len(),
-            document.loaded_delta_count()
+            "loro change: doc={doc} op={op} deltas={} blocks={blocks:?} vv={:?}",
+            document.loaded_delta_count(),
+            document.version_vector(),
         ));
     }
 }
@@ -530,11 +545,7 @@ fn new(args: &NewArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), 
     };
     let result = backend.new_document(&request)?;
     if result.created {
-        logger.debug(format!(
-            "loro change op=new doc={} blocks={}",
-            result.path,
-            result.content.lines().count()
-        ));
+        log_change(&backend, logger, "new", &DocPath::new(&result.path));
     }
     logger.info(format!(
         "{} {}",
@@ -559,16 +570,9 @@ fn new(args: &NewArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), 
 fn find(args: &FindArgs, cli: &Cli, output: Output) -> Result<(), CliError> {
     let root = root_for(cli)?;
     let backend = DataBackend::open(&root)?;
-    let query = FindQuery {
-        text: args.query.clone(),
-        properties: args.properties.clone(),
-        tags: args.tag.clone(),
-        type_name: args.type_name.clone(),
-        glob: args.glob.clone(),
-        limit: args.limit,
-        all: args.all,
-        filenames_only: args.filenames_only,
-    };
+    let query = args
+        .selector
+        .to_find_query(args.properties.clone(), args.filenames_only);
     let hits = backend.find(&query)?;
     output.print(&hits, |hits| {
         for hit in hits {
@@ -622,19 +626,28 @@ fn query(args: &QueryArgs, cli: &Cli, output: Output) -> Result<(), CliError> {
     Ok(())
 }
 
+fn confirm_multi_file(
+    multi: bool,
+    apply: bool,
+    prompt: &str,
+    err_msg: &str,
+    print_preview: impl FnOnce(),
+) -> Result<(), CliError> {
+    if multi && !apply {
+        print_preview();
+        if !confirm_apply(prompt) {
+            return Err(CliError::user(err_msg));
+        }
+    }
+    Ok(())
+}
+
 fn set(args: &SetArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), CliError> {
     let root = root_for(cli)?;
     let mut backend = DataBackend::open(&root)?;
-    let query = FindQuery {
-        text: args.query.clone(),
-        properties: args.selectors.clone(),
-        tags: args.tag.clone(),
-        type_name: args.type_name.clone(),
-        glob: args.glob.clone(),
-        limit: args.limit,
-        all: args.all,
-        filenames_only: true,
-    };
+    let query = args
+        .selector
+        .to_find_query(args.selectors.clone(), true);
     let docs: Vec<DocPath> = backend
         .find_for_write(&query)?
         .into_iter()
@@ -644,19 +657,18 @@ fn set(args: &SetArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), 
         return Err(CliError::user("no documents matched the selectors"));
     }
     let updates = parse_pairs(&args.properties)?;
-    let multi = docs.len() > 1;
-    if multi && !args.apply && !args.dry_run {
-        let outcomes = if args.continue_on_error {
-            preview_each(&mut backend, &docs, &updates, args.string)?
-        } else {
-            backend.set_properties(&docs, &updates, args.string, false)?
-        };
-        output.print(&outcomes, |outcomes| print_set_outcomes(outcomes));
-        if !confirm_apply("apply this multi-file update?") {
-            return Err(CliError::user(
-                "preview only: re-run with --apply to update multiple documents",
-            ));
-        }
+    if !args.dry_run {
+        confirm_multi_file(
+            docs.len() > 1,
+            args.apply,
+            "apply this multi-file update?",
+            "preview only: re-run with --apply to update multiple documents",
+            || {
+                if let Ok(outcomes) = backend.set_properties(&docs, &updates, args.string, false) {
+                    output.print(&outcomes, |outcomes| print_set_outcomes(outcomes));
+                }
+            },
+        )?;
     }
     let write = !args.dry_run;
     let outcomes = if args.continue_on_error {
@@ -664,7 +676,7 @@ fn set(args: &SetArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), 
         for doc in &docs {
             match backend.set_properties(std::slice::from_ref(doc), &updates, args.string, write) {
                 Ok(mut outcomes) => all.append(&mut outcomes),
-                Err(error) => logger.warn(format!("{}: {error}", doc)),
+                Err(error) => logger.warn(format!("{doc}: {error}")),
             }
         }
         all
@@ -675,8 +687,7 @@ fn set(args: &SetArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), 
         let mut logged = BTreeSet::new();
         for outcome in &outcomes {
             if logged.insert(outcome.doc_path.clone()) {
-                let doc = DocPath::new(&outcome.doc_path);
-                log_change(&backend, logger, "set", &doc);
+                log_change(&backend, logger, "set", &DocPath::new(&outcome.doc_path));
             }
         }
     }
@@ -695,21 +706,6 @@ fn set(args: &SetArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), 
     Ok(())
 }
 
-fn preview_each(
-    backend: &mut DataBackend,
-    docs: &[DocPath],
-    updates: &[(String, String)],
-    string_mode: bool,
-) -> Result<Vec<SetOutcome>, DataError> {
-    let mut all = Vec::new();
-    for doc in docs {
-        let mut outcomes =
-            backend.set_properties(std::slice::from_ref(doc), updates, string_mode, false)?;
-        all.append(&mut outcomes);
-    }
-    Ok(all)
-}
-
 fn mv(args: &MvArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), CliError> {
     let root = root_for(cli)?;
     let mut backend = DataBackend::open(&root)?;
@@ -719,33 +715,27 @@ fn mv(args: &MvArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), Cl
     // A move always touches the moved document. Link rewrites add more.
     let mut affected: BTreeSet<&str> = BTreeSet::from([plan.from.as_str()]);
     affected.extend(plan.rewrites.iter().map(|item| item.doc_path.as_str()));
-    let multi = affected.len() > 1;
     if args.dry_run {
         output.print(&plan, print_move);
         println!("(dry run — nothing written)");
         return Ok(());
     }
-    if multi && !args.apply {
-        output.print(&plan, print_move);
-        if !confirm_apply("apply this move and rewrite inbound links?") {
-            return Err(CliError::user(
-                "preview only: re-run with --apply to rewrite multiple documents",
-            ));
-        }
-    }
+    confirm_multi_file(
+        affected.len() > 1,
+        args.apply,
+        "apply this move and rewrite inbound links?",
+        "preview only: re-run with --apply to rewrite multiple documents",
+        || output.print(&plan, print_move),
+    )?;
     let report = backend.move_with_links(&from, &to, true)?;
     logger.debug(format!(
         "loro change op=mv from={from} to={to} rewrites={}",
         report.rewrites.len()
     ));
-    for doc in report
-        .rewrites
-        .iter()
-        .map(|item| DocPath::new(&item.doc_path))
-    {
-        log_change(&backend, logger, "mv-link", &doc);
+    for item in &report.rewrites {
+        log_change(&backend, logger, "mv-link", &DocPath::new(&item.doc_path));
     }
-    logger.info(format!("moved {} -> {}", from, to));
+    logger.info(format!("moved {from} -> {to}"));
     output.print(&report, print_move);
     Ok(())
 }
@@ -796,14 +786,13 @@ fn lint(args: &LintArgs, cli: &Cli, output: Output, logger: Logger) -> Result<()
             println!("(dry run — nothing written)");
             return Ok(());
         }
-        if affected.len() > 1 && !args.apply {
-            output.print(&preview, print_lint_fix);
-            if !confirm_apply("apply these lint fixes?") {
-                return Err(CliError::user(
-                    "preview only: re-run with --apply to fix multiple documents",
-                ));
-            }
-        }
+        confirm_multi_file(
+            affected.len() > 1,
+            args.apply,
+            "apply these lint fixes?",
+            "preview only: re-run with --apply to fix multiple documents",
+            || output.print(&preview, print_lint_fix),
+        )?;
         let report = backend.lint_fix(
             &paths,
             args.type_name.as_deref(),
@@ -1033,81 +1022,102 @@ fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<
 
     let flush = Duration::from_millis(args.flush_interval.max(1));
     let maintenance_every = Duration::from_secs(args.maintenance_interval.max(1));
+    let mut flush_deadline: Option<Instant> = None;
     let mut last_maintenance = Instant::now();
+    let mut pending_flush: BTreeMap<DocPath, (&'static str, bool)> = BTreeMap::new();
     let mut changed = 0usize;
     loop {
         if interrupted.load(Ordering::SeqCst) {
             break;
         }
-        match receiver.recv_timeout(flush) {
+        let timeout = flush_deadline.map_or(flush, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        match receiver.recv_timeout(timeout) {
             Ok((event, source)) => {
                 let path = event.path.clone();
+                let kind_name = event_kind_name(event.kind);
+                let already_indexed = backend.is_indexed(&path).unwrap_or(false);
+                let first_time = !already_indexed;
                 match (event.kind, source) {
-                    (FileEventKind::Removed, _) => match backend.delete(&path) {
-                        Ok(()) => {
-                            changed += 1;
-                            logger.info(format!("removed {path}"));
+                    (FileEventKind::Removed, _) => {
+                        logger.debug(format!(
+                            "watch event: kind=removed doc={path} indexed={already_indexed}"
+                        ));
+                        pending_flush.remove(&path);
+                        match backend.delete(&path) {
+                            Ok(()) => {
+                                changed += 1;
+                                logger.info(format!("removed {path}"));
+                                logger.debug(format!("cleared Tier 2/3 state for {path}"));
+                            }
+                            Err(error) => logger.warn(format!("remove {path}: {error}")),
                         }
-                        Err(error) => logger.warn(format!("remove {path}: {error}")),
-                    },
+                    }
                     (_, Some(source)) => {
-                        let result = if args.live {
-                            // Debug path: behave like a live session and keep the
-                            // document open so later edits and remote updates merge
-                            // through the same Loro state.
-                            backend.apply_external_edit(&path, &source).map(|()| true)
+                        logger.debug(format!(
+                            "watch event: kind={kind_name} doc={path} bytes={} indexed={already_indexed}",
+                            source.len()
+                        ));
+                        let op = if args.live {
+                            "apply_external_edit"
                         } else {
-                            backend.index_external_edit(&path, &source)
+                            "index_external_edit"
+                        };
+                        let result = if args.live {
+                            backend.apply_external_edit_ops(&path, &source).map(Some)
+                        } else {
+                            backend.index_external_edit_ops(&path, &source)
                         };
                         match result {
-                            Ok(used_loro) => {
-                                // A merged CRDT doc may contain more than the editor
-                                // wrote; write the one canonical Markdown back before
-                                // releasing the in-memory copy.
-                                if used_loro && let Err(error) = backend.flush(&path) {
-                                    logger.warn(format!("writeback {path}: {error}"));
-                                }
+                            Ok(Some(ops)) => {
+                                logger.debug(format!(
+                                    "crdt diff: doc={path} op={op} ops=[{}]",
+                                    format_block_ops(&ops)
+                                ));
+                                pending_flush
+                                    .entry(path.clone())
+                                    .and_modify(|entry| {
+                                        entry.0 = op;
+                                        entry.1 |= first_time;
+                                    })
+                                    .or_insert((op, first_time));
+                                let deadline =
+                                    *flush_deadline.get_or_insert_with(|| Instant::now() + flush);
+                                logger.debug(format!(
+                                    "queued flush: doc={path} op={op} first_time={first_time} pending={} flush_in_ms={}",
+                                    pending_flush.len(),
+                                    deadline
+                                        .saturating_duration_since(Instant::now())
+                                        .as_millis()
+                                ));
+                            }
+                            Ok(None) => {
                                 changed += 1;
-                                logger.info(format!("ingested {path}"));
-                                if used_loro {
-                                    let debug = backend.document(&path).map(|document| {
-                                        let blocks = document
-                                            .snapshot()
-                                            .map(|snapshot| {
-                                                snapshot
-                                                    .blocks
-                                                    .iter()
-                                                    .map(|block| block.id.to_string())
-                                                    .collect::<Vec<_>>()
-                                            })
-                                            .unwrap_or_default();
-                                        (
-                                            document.version_vector(),
-                                            document.loaded_delta_count(),
-                                            blocks,
-                                        )
-                                    });
-                                    logger.debug(format!(
-                                        "loro change: doc={path} op=apply_external_edit delta_seq={:?} blocks={:?} vv={:?}",
-                                        debug.as_ref().map(|(_, deltas, _)| *deltas),
-                                        debug.as_ref().map(|(_, _, blocks)| blocks),
-                                        debug.as_ref().map(|(vv, _, _)| vv),
-                                    ));
-                                } else {
-                                    logger.debug(format!("indexed {path} without Loro"));
-                                }
-                                if !args.live {
-                                    // Maintenance must not accumulate open documents.
-                                    backend.release(&path);
-                                }
+                                logger.info(format!(
+                                    "{} {path}",
+                                    if first_time { "indexed" } else { "changed" }
+                                ));
+                                logger.debug(format!(
+                                    "indexed {path} without Loro (kind={kind_name} first_time={first_time} bytes={})",
+                                    source.len()
+                                ));
                             }
                             Err(error) => logger.warn(format!("ingest {path}: {error}")),
                         }
                     }
                     (_, None) => logger.warn(format!("could not read {path}")),
                 }
+                if flush_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    flush_pending(&mut backend, &mut pending_flush, args.live, &mut changed, logger);
+                    flush_deadline = None;
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !pending_flush.is_empty() {
+                    flush_pending(&mut backend, &mut pending_flush, args.live, &mut changed, logger);
+                }
+                flush_deadline = None;
                 if last_maintenance.elapsed() >= maintenance_every {
                     maintenance(&mut backend, logger);
                     last_maintenance = Instant::now();
@@ -1116,6 +1126,7 @@ fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    flush_pending(&mut backend, &mut pending_flush, args.live, &mut changed, logger);
     backend.stop_watching();
     if interrupted.load(Ordering::SeqCst)
         && let Err(error) = backend.flush_all()
@@ -1125,6 +1136,55 @@ fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<
     summary.changed = changed;
     output.print(&summary, print_watch_report);
     Ok(())
+}
+
+fn event_kind_name(kind: FileEventKind) -> &'static str {
+    match kind {
+        FileEventKind::Created => "created",
+        FileEventKind::Modified => "modified",
+        FileEventKind::Removed => "removed",
+    }
+}
+
+fn format_block_ops(ops: &[hirn_data::tier1::diff::BlockOp]) -> String {
+    if ops.is_empty() {
+        return "frontmatter/noop".to_string();
+    }
+    ops.iter()
+        .map(|op| match op {
+            hirn_data::tier1::diff::BlockOp::Insert { index, .. } => format!("insert@{index}"),
+            hirn_data::tier1::diff::BlockOp::Delete { index } => format!("delete@{index}"),
+            hirn_data::tier1::diff::BlockOp::Update { index, .. } => format!("update@{index}"),
+            hirn_data::tier1::diff::BlockOp::Move { from, to } => format!("move@{from}->{to}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn flush_pending(
+    backend: &mut DataBackend,
+    pending: &mut BTreeMap<DocPath, (&'static str, bool)>,
+    live: bool,
+    changed: &mut usize,
+    logger: Logger,
+) {
+    for (path, (op, first_time)) in std::mem::take(pending) {
+        if let Err(error) = backend.flush(&path) {
+            logger.warn(format!("writeback {path}: {error}"));
+        } else {
+            *changed += 1;
+            logger.info(format!(
+                "{} {path}",
+                if first_time { "indexed" } else { "changed" }
+            ));
+            log_change(backend, logger, op, &path);
+        }
+        if !live {
+            // Maintenance must not accumulate open documents.
+            backend.release(&path);
+            logger.debug(format!("released {path} from memory"));
+        }
+    }
 }
 
 fn startup_scan(
@@ -1248,12 +1308,8 @@ fn print_set_outcomes(outcomes: &[SetOutcome]) {
     println!("{} change(s)", outcomes.len());
 }
 
-fn print_table(rows: &[Value]) {
-    if rows.is_empty() {
-        println!("no rows");
-        return;
-    }
-    let mut columns: Vec<String> = Vec::new();
+fn json_columns(rows: &[Value]) -> Vec<String> {
+    let mut columns = Vec::new();
     for row in rows {
         if let Some(object) = row.as_object() {
             for key in object.keys() {
@@ -1263,6 +1319,15 @@ fn print_table(rows: &[Value]) {
             }
         }
     }
+    columns
+}
+
+fn print_table(rows: &[Value]) {
+    if rows.is_empty() {
+        println!("no rows");
+        return;
+    }
+    let columns = json_columns(rows);
     if columns.is_empty() {
         for row in rows {
             println!("{row}");
@@ -1307,16 +1372,7 @@ fn print_row(cells: &[String], widths: &[usize]) {
 }
 
 fn print_csv(rows: &[Value]) {
-    let mut columns = Vec::new();
-    for row in rows {
-        if let Some(object) = row.as_object() {
-            for key in object.keys() {
-                if !columns.contains(key) {
-                    columns.push(key.clone());
-                }
-            }
-        }
-    }
+    let columns = json_columns(rows);
     if columns.is_empty() {
         return;
     }

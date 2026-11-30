@@ -369,6 +369,15 @@ impl PropertyValue {
             serde_json::Value::Object(map) => Self::Map(map.clone()),
         }
     }
+
+    /// Human-readable display string for frontmatter reports and diffs.
+    pub fn display_value(&self) -> String {
+        match self {
+            Self::Null => String::new(),
+            Self::String(value) => value.clone(),
+            other => serde_json::to_string(&other.to_sql()).unwrap_or_default(),
+        }
+    }
 }
 
 /// The type of a frontmatter property.
@@ -539,4 +548,9 @@ impl ProjectLayout {
             .join(".hirn")
             .join("models")
     }
+}
+
+/// Directories skipped when scanning or watching a project tree.
+pub(crate) fn is_ignored_dir(name: &str) -> bool {
+    name.starts_with('.') || name == "target" || name == "node_modules"
 }

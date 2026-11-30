@@ -33,6 +33,8 @@ pub enum Error {
     NotFound(String),
     /// The caller asked for something the backend refuses.
     Invalid(String),
+    /// The derived index is missing or out of date with Tier 1.
+    StaleIndex(String),
     /// The RPC envelope was malformed or named an unknown method.
     Rpc(String),
 }
@@ -60,6 +62,7 @@ impl fmt::Display for Error {
             Self::Embedding(msg) => write!(f, "embedding error: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Invalid(msg) => write!(f, "invalid request: {msg}"),
+            Self::StaleIndex(msg) => write!(f, "{msg}"),
             Self::Rpc(msg) => write!(f, "rpc error: {msg}"),
         }
     }
