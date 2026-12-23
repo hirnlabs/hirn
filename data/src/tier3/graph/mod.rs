@@ -124,6 +124,25 @@ impl GraphIndex {
         Ok(out)
     }
 
+    /// Return distinct non-ghost 1-hop linked document paths, excluding `doc`.
+    pub fn neighbor_paths(&self, doc: &DocPath) -> Result<Vec<String>> {
+        let params = HashMap::from([("path".to_string(), Value::from(doc.as_str()))]);
+        let result = self.db.execute_with_params(
+            "MATCH (a:Document {path: $path})-[:LINKS_TO]-(b:Document) WHERE b.is_ghost = false RETURN DISTINCT b.path AS path",
+            params,
+        )?;
+        let self_path = doc.as_str();
+        let mut paths = Vec::new();
+        for row in result.rows() {
+            if let Some(Value::String(p)) = row.first()
+                && p.as_str() != self_path
+            {
+                paths.push(p.as_str().to_string());
+            }
+        }
+        Ok(paths)
+    }
+
     fn query_ids(&self, cypher: &str, params: HashMap<String, Value>) -> Result<Vec<u64>> {
         let result = if params.is_empty() {
             self.db.execute_language(cypher, "cypher", None)?

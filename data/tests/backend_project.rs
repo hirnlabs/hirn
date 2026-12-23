@@ -3,10 +3,10 @@
 mod common;
 
 use common::{NOTE_SCHEMA, fixture, write_file};
+use hirn_data::api::{RetrieveMode, RetrieveQuery};
 use hirn_data::backend::DataBackend;
 use hirn_data::types::{BlockId, DocPath, PropertyValue, TypeName};
-use hirn_data::vector::{VectorChunk, VectorHit, VectorIndex};
-use hirn_data::{DocumentSnapshot, Error, Result};
+use hirn_data::{BlockEmbedding, DocumentSnapshot, Embedder, EmbeddingSpec, Error, Result};
 
 const FIRST_NOTE: &str = "---
 title: First note
@@ -43,20 +43,23 @@ struct StubEmbedder {
     embeds: std::sync::atomic::AtomicUsize,
 }
 
-impl VectorIndex for StubEmbedder {
-    fn upsert_document(&self, _doc: &DocPath, chunks: &[VectorChunk]) -> Result<usize> {
+impl Embedder for StubEmbedder {
+    fn spec(&self) -> EmbeddingSpec {
+        EmbeddingSpec::new("stub", 4).unwrap()
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         self.embeds
-            .fetch_add(chunks.len(), std::sync::atomic::Ordering::Relaxed);
-        Ok(chunks.len())
-    }
-    fn delete_document(&self, _doc: &DocPath) -> Result<()> {
-        Ok(())
-    }
-    fn search(&self, _query: &[f32], _k: usize) -> Result<Vec<VectorHit>> {
-        Ok(Vec::new())
-    }
-    fn len(&self) -> Result<usize> {
-        Ok(0)
+            .fetch_add(texts.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(texts
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| {
+                let mut v = vec![0.0f32; 4];
+                v[idx % 4] = 1.0;
+                v
+            })
+            .collect())
     }
 }
 
@@ -153,7 +156,7 @@ fn backend_loads_a_document_and_derives_every_index() {
     assert_eq!(rows[0]["target"], "Second Note.md");
 
     let vectors = StubEmbedder::default();
-    let count = backend.derive_vectors(&doc, &vectors).unwrap();
+    let count = backend.embed_with(&vectors, Some(&doc)).unwrap();
     assert_eq!(count, 3);
     assert_eq!(
         vectors.embeds.load(std::sync::atomic::Ordering::Relaxed),
@@ -547,5 +550,243 @@ fn load_existing_and_lint_type_filter_respect_frontmatter_type() {
             .any(|finding| finding.doc_path == "jobs/01-task.md"),
         "expected findings for jobs/01-task.md, got {:?}",
         report.findings
+    );
+}
+
+#[test]
+fn decoupled_embedding_flow_skips_unchanged_switches_dim_and_clears() {
+    let dir = note_fixture();
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+    assert_eq!(backend.embedding_spec().unwrap(), None);
+
+    let spec4 = EmbeddingSpec::new("stub", 4).unwrap();
+    let pending = backend.pending_embedding_chunks(&spec4, None).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(backend.embedding_spec().unwrap(), Some(spec4.clone()));
+
+    let mut total = 0usize;
+    for doc_pending in &pending {
+        let upserts: Vec<BlockEmbedding> = doc_pending
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| {
+                let mut vector = vec![0.0f32; 4];
+                vector[if i == 0 { 0 } else { 1 }] = 1.0;
+                BlockEmbedding {
+                    block_id: chunk.block_id.clone(),
+                    vector,
+                    hash: chunk.hash.clone(),
+                }
+            })
+            .collect();
+        total += backend
+            .store_embeddings(&spec4, &doc_pending.doc_path, &upserts, &doc_pending.stale_block_ids)
+            .unwrap();
+    }
+    assert!(total >= 4);
+
+    let hits = backend.query_vectors(&[1.0, 0.0, 0.0, 0.0], 5).unwrap();
+    assert!(!hits.is_empty());
+
+    // Unchanged chunks are skipped on the next pending scan.
+    let again = backend.pending_embedding_chunks(&spec4, None).unwrap();
+    assert!(again.is_empty(), "expected no pending chunks, got {again:?}");
+
+    // Switching model/dim resets stored vectors and re-queues all chunks.
+    let spec8 = EmbeddingSpec::new("stub-v2", 8).unwrap();
+    let reset_pending = backend.pending_embedding_chunks(&spec8, None).unwrap();
+    assert_eq!(reset_pending.len(), 2);
+    assert_eq!(backend.embedding_spec().unwrap(), Some(spec8.clone()));
+    assert!(
+        backend
+            .query_vectors(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 5)
+            .unwrap()
+            .is_empty()
+    );
+
+    let first_doc = &reset_pending[0];
+    let upserts8: Vec<BlockEmbedding> = first_doc
+        .chunks
+        .iter()
+        .map(|chunk| BlockEmbedding {
+            block_id: chunk.block_id.clone(),
+            vector: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            hash: chunk.hash.clone(),
+        })
+        .collect();
+    backend
+        .store_embeddings(&spec8, &first_doc.doc_path, &upserts8, &first_doc.stale_block_ids)
+        .unwrap();
+    assert!(
+        !backend
+            .query_vectors(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 5)
+            .unwrap()
+            .is_empty()
+    );
+
+    backend.clear_embeddings().unwrap();
+    assert_eq!(backend.embedding_spec().unwrap(), None);
+    assert!(
+        backend
+            .query_vectors(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 5)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn retrieve_supports_keyword_fallback_hybrid_rrf_filters_context_and_graph() {
+    let dir = fixture(&[
+        ("notes/schema.toml", NOTE_SCHEMA),
+        (
+            "notes/both.md",
+            "---\ntitle: Both Match\nstatus: draft\ntags:\n  - alpha\n---\n\nContext before sentence.\n\nA note discussing quartz minerals and [[notes/linked]].\n\nContext after sentence.\n",
+        ),
+        (
+            "notes/lex_only.md",
+            "---\ntitle: Lexical Only\nstatus: draft\ntags:\n  - alpha\n---\n\nQuartz quartz quartz everywhere in text.\n",
+        ),
+        (
+            "notes/sem_only.md",
+            "---\ntitle: Semantic Only\nstatus: draft\ntags:\n  - beta\n---\n\nVolcanic basalt formations.\n",
+        ),
+        (
+            "notes/linked.md",
+            "---\ntitle: Linked Neighbor\nstatus: done\ntags:\n  - alpha\n---\n\nDark obsidian glass.\n",
+        ),
+    ]);
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+
+    // Keyword mode works without embeddings.
+    let kw_hits = backend
+        .retrieve(&RetrieveQuery {
+            text: Some("quartz".into()),
+            mode: RetrieveMode::Keyword,
+            limit: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(kw_hits.len(), 2);
+    assert!(kw_hits.iter().all(|h| h.fts_rank.is_some() && h.vector_rank.is_none()));
+
+    // Hybrid gracefully falls back to FTS5 when embeddings are not configured.
+    let fallback_hits = backend
+        .retrieve(&RetrieveQuery {
+            text: Some("quartz".into()),
+            vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            mode: RetrieveMode::Hybrid,
+            limit: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(fallback_hits.len(), 2);
+    assert!(
+        fallback_hits
+            .iter()
+            .all(|h| h.fts_rank.is_some() && h.vector_rank.is_none())
+    );
+
+    // Configure 4d vectors:
+    // - sem_only ("basalt") is vector rank 1 ([1.0, 0.0, 0.0, 0.0])
+    // - both ("quartz") is vector rank 2 ([0.9, 0.4358899, 0.0, 0.0]) AND FTS rank 2
+    // - lex_only ("quartz quartz quartz") is FTS rank 1, orthogonal vector ([0.0, 0.0, 1.0, 0.0])
+    // - linked ("obsidian") is left unembedded so expand_graph surfaces it via 1-hop link
+    let spec = EmbeddingSpec::new("stub", 4).unwrap();
+    for doc_pending in backend.pending_embedding_chunks(&spec, None).unwrap() {
+        if doc_pending.doc_path.as_str() == "notes/linked.md" {
+            continue;
+        }
+        let upserts: Vec<BlockEmbedding> = doc_pending
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let vector = if chunk.text.contains("basalt") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else if chunk.text.contains("quartz minerals") {
+                    vec![0.9, 0.4358899, 0.0, 0.0]
+                } else if chunk.text.contains("Quartz quartz") {
+                    vec![0.0, 0.0, 1.0, 0.0]
+                } else {
+                    vec![0.0, 0.0, 0.0, 1.0]
+                };
+                BlockEmbedding {
+                    block_id: chunk.block_id.clone(),
+                    vector,
+                    hash: chunk.hash.clone(),
+                }
+            })
+            .collect();
+        backend
+            .store_embeddings(&spec, &doc_pending.doc_path, &upserts, &doc_pending.stale_block_ids)
+            .unwrap();
+    }
+
+    // Hybrid RRF boosts notes/both.md above either single-leg #1, hydrates context, and expands graph.
+    let hybrid_hits = backend
+        .retrieve(&RetrieveQuery {
+            text: Some("quartz".into()),
+            vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            mode: RetrieveMode::Hybrid,
+            limit: Some(10),
+            context_window: 1,
+            expand_graph: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!hybrid_hits.is_empty());
+    let top = &hybrid_hits[0];
+    assert_eq!(top.doc_path, "notes/both.md", "{hybrid_hits:?}");
+    assert!(top.fts_rank.is_some() && top.vector_rank.is_some(), "{top:?}");
+    let ctx = top.context.as_deref().unwrap_or("");
+    assert!(ctx.contains("Context before sentence."), "{ctx}");
+    assert!(ctx.contains("Context after sentence."), "{ctx}");
+    assert!(
+        hybrid_hits
+            .iter()
+            .any(|h| h.doc_path == "notes/linked.md" && h.via_graph),
+        "expected 1-hop graph neighbor notes/linked.md in {hybrid_hits:?}"
+    );
+
+    // Metadata pre-filter restricts results by type_name and tags.
+    let filtered = backend
+        .retrieve(&RetrieveQuery {
+            text: Some("quartz".into()),
+            vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            mode: RetrieveMode::Hybrid,
+            type_name: Some("notes".into()),
+            tags: vec!["alpha".into()],
+            limit: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!filtered.is_empty());
+    assert!(
+        filtered.iter().all(|h| h.doc_path != "notes/sem_only.md"),
+        "expected sem_only.md filtered out: {filtered:?}"
+    );
+
+    // Semantic mode hydrates text and reports vector rank/distance only.
+    let sem_hits = backend
+        .retrieve(&RetrieveQuery {
+            vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            mode: RetrieveMode::Semantic,
+            limit: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(sem_hits[0].doc_path, "notes/sem_only.md");
+    assert_eq!(sem_hits[0].vector_rank, Some(1));
+    assert!(sem_hits[0].fts_rank.is_none());
+    assert!(
+        sem_hits[0]
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("basalt"),
+        "{:?}",
+        sem_hits[0]
     );
 }

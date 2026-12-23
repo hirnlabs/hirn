@@ -10,10 +10,12 @@
   },
   "vectors": 0,
   "embeddable_blocks": 8,
+  "embedding_model": null,
+  "embedding_dim": null,
   "orphaned_crdt_docs": [],
   "orphaned_deltas": [],
   "issues": [],
   "warnings": [
-    "vector index is empty; run `rebuild` to embed 8 block(s)"
+    "embeddings not configured (FTS5, SQL, and graph are active)"
   ]
 }

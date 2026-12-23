@@ -54,7 +54,7 @@ enum Command {
     Mv(MvArgs),
     Lint(LintArgs),
     Summary,
-    Rebuild(RebuildArgs),
+    Rebuild,
     Doctor,
     Watch(WatchArgs),
 }
@@ -193,12 +193,6 @@ struct LintArgs {
     apply: bool,
     #[arg(long)]
     dry_run: bool,
-}
-
-#[derive(Debug, Args)]
-struct RebuildArgs {
-    #[arg(long)]
-    no_vectors: bool,
 }
 
 #[derive(Debug, Args)]
@@ -357,7 +351,7 @@ fn run(cli: &Cli, output: Output, logger: Logger) -> Result<(), CliError> {
         Command::Mv(args) => mv(args, cli, output, logger),
         Command::Lint(args) => lint(args, cli, output, logger),
         Command::Summary => summary(cli, output),
-        Command::Rebuild(args) => rebuild(args, cli, output, logger),
+        Command::Rebuild => rebuild(cli, output),
         Command::Doctor => doctor(cli, output),
         Command::Watch(args) => watch(args, cli, output, logger),
     }
@@ -826,31 +820,10 @@ fn print_summary(report: &SummaryReport) {
     }
 }
 
-fn rebuild(args: &RebuildArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), CliError> {
+fn rebuild(cli: &Cli, output: Output) -> Result<(), CliError> {
     let root = root_for(cli)?;
     let mut backend = DataBackend::open(&root)?;
-    let report = if args.no_vectors {
-        backend.rebuild_index_preserving_vectors()?
-    } else {
-        match backend.open_vector_index() {
-            Ok(vectors) => match backend.rebuild_index_with_vectors(vectors.as_ref()) {
-                Ok(report) => report,
-                Err(DataError::Embedding(message)) => {
-                    logger.warn(format!(
-                        "embedding failed ({message}); keeping text indices and existing vectors"
-                    ));
-                    backend.rebuild_index_preserving_vectors()?
-                }
-                Err(error) => return Err(error.into()),
-            },
-            Err(error) => {
-                logger.warn(format!(
-                    "embedding model unavailable ({error}); rebuilding text indices only"
-                ));
-                backend.rebuild_index_preserving_vectors()?
-            }
-        }
-    };
+    let report = backend.rebuild_index_preserving_vectors()?;
     output.print(&report, |report| {
         println!(
             "rebuilt {} document(s); vectors {}/{} ({:.0}%)",
@@ -876,15 +849,25 @@ fn doctor(cli: &Cli, output: Output) -> Result<(), CliError> {
 }
 
 fn print_doctor(report: &DoctorReport) {
+    let vectors_status = match (&report.embedding_model, report.embedding_dim) {
+        (Some(model), Some(dim)) => {
+            format!(
+                "vectors {}/{} ({model} {dim}d)",
+                report.vectors, report.embeddable_blocks
+            )
+        }
+        _ => format!(
+            "vectors 0/{} (embeddings not configured)",
+            report.embeddable_blocks
+        ),
+    };
     println!(
-        "index: {}; vectors {}/{} block(s)",
+        "index: {}; {vectors_status}",
         if report.freshness.fresh {
             "fresh"
         } else {
             "stale"
         },
-        report.vectors,
-        report.embeddable_blocks
     );
     for issue in &report.issues {
         println!("  issue: {issue}");
@@ -1099,13 +1082,6 @@ fn maintenance(backend: &mut DataBackend, logger: Logger) {
         Ok(0) => {}
         Ok(count) => logger.info(format!("compacted {count} CRDT delta journal(s)")),
         Err(error) => logger.warn(format!("CRDT compaction: {error}")),
-    }
-    if let Ok(vectors) = backend.open_vector_index() {
-        match backend.embed_pending(vectors.as_ref()) {
-            Ok(0) => {}
-            Ok(count) => logger.info(format!("embedded {count} changed chunk(s)")),
-            Err(error) => logger.warn(format!("embedding pass: {error}")),
-        }
     }
 }
 

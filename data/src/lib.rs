@@ -6,7 +6,7 @@
 //! - **Tier 2** (`tier2`): Loro CRDT persisted in `.hirn/crdt.db` (SQLite WAL),
 //!   file watcher, atomic write-back, and snapshot compaction.
 //! - **Tier 3** (`tier3`): derived, recomputable indices — SQLite (`index.db`)
-//!   with typed views, FTS5, and `sqlite-vec`, plus Grafeo (`graph.grafeo`).
+//!   with typed views, FTS5, and optional `sqlite-vec`, plus Grafeo (`graph.grafeo`).
 //!
 //! `rpc` exposes the backend as JSON-RPC 2.0 over any transport.
 //!
@@ -49,7 +49,9 @@ pub use types::{
     Block, BlockId, BlockKind, DocPath, DocumentSnapshot, NodeHandle, ProjectLayout, PropertyType,
     PropertyValue, TypeName,
 };
-pub use vector::{EMBEDDING_DIM, VectorChunk, VectorHit, VectorIndex};
+pub use vector::{
+    BlockEmbedding, Embedder, EmbeddingSpec, PendingChunk, PendingDocChunks, VectorHit, chunk_hash,
+};
 
 #[cfg(test)]
 mod internal_tests;

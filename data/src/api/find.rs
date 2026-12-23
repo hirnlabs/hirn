@@ -10,6 +10,9 @@ use crate::backend::DataBackend;
 use crate::error::{Error, Result};
 use crate::search::{SearchNode, parse as parse_search};
 use crate::tier1::schema::{matches_property_filters, parse_property_filters};
+use crate::tier3::sqlite::DocumentRow;
+
+pub(crate) type FtsHitRow = (String, Option<String>, String, f64);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindQuery {
@@ -64,15 +67,12 @@ impl DataBackend {
         } else {
             query.limit.unwrap_or(20)
         };
-        let filters = parse_property_filters(&query.properties)?;
-
-        let mut candidates = self.index.list_documents()?;
-        if let Some(type_name) = &query.type_name {
-            candidates.retain(|(_, _, candidate)| candidate.as_deref() == Some(type_name));
-        }
-        if let Some(glob) = &query.glob {
-            candidates.retain(|(path, _, _)| glob_match(glob, path));
-        }
+        let mut candidates = self.filtered_candidates(
+            query.type_name.as_deref(),
+            query.glob.as_deref(),
+            &query.properties,
+            &query.tags,
+        )?;
 
         let mut text_hits = HashMap::new();
         if let Some(text) = query.text.as_deref().filter(|t| !t.trim().is_empty()) {
@@ -83,21 +83,8 @@ impl DataBackend {
             candidates.retain(|(path, _, _)| matched.contains(path));
         }
 
-        let all_props = if !filters.is_empty() || !query.tags.is_empty() {
-            Some(self.index.all_document_properties()?)
-        } else {
-            None
-        };
-        let empty_props = IndexMap::new();
-
         let mut out = Vec::new();
         for (path, title, type_name) in candidates {
-            if let Some(all_props) = &all_props {
-                let props = all_props.get(&path).unwrap_or(&empty_props);
-                if !matches_property_filters(props, &filters, &query.tags) {
-                    continue;
-                }
-            }
             let hit = (!query.filenames_only)
                 .then(|| text_hits.remove(&path))
                 .flatten();
@@ -118,6 +105,54 @@ impl DataBackend {
                 .then_with(|| left.doc_path.cmp(&right.doc_path))
         });
         out.truncate(limit);
+        Ok(out)
+    }
+
+    pub(crate) fn filtered_candidates(
+        &self,
+        type_name: Option<&str>,
+        glob: Option<&str>,
+        properties: &[String],
+        tags: &[String],
+    ) -> Result<Vec<DocumentRow>> {
+        let filters = parse_property_filters(properties)?;
+        let mut candidates = self.index.list_documents()?;
+        if let Some(type_name) = type_name {
+            candidates.retain(|(_, _, candidate)| candidate.as_deref() == Some(type_name));
+        }
+        if let Some(glob) = glob {
+            candidates.retain(|(path, _, _)| glob_match(glob, path));
+        }
+        if !filters.is_empty() || !tags.is_empty() {
+            let all_props = self.index.all_document_properties()?;
+            let empty_props = IndexMap::new();
+            candidates.retain(|(path, _, _)| {
+                let props = all_props.get(path).unwrap_or(&empty_props);
+                matches_property_filters(props, &filters, tags)
+            });
+        }
+        Ok(candidates)
+    }
+
+    pub(crate) fn fts_hits(&self, text: &str, universe: &HashSet<String>) -> Result<Vec<FtsHitRow>> {
+        let node = parse_search(text).map_err(Error::Invalid)?;
+        let mut text_hits = HashMap::new();
+        let matched = self.evaluate_text_node(&node, universe, true, &mut text_hits)?;
+        let mut out: Vec<FtsHitRow> = matched
+            .into_iter()
+            .filter(|path| universe.contains(path))
+            .filter_map(|path| {
+                let hit = text_hits.remove(&path)?;
+                Some((path, hit.block_id, hit.text, hit.score))
+            })
+            .collect();
+        out.sort_by(|left, right| {
+            left.3
+                .partial_cmp(&right.3)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.0.cmp(&right.0))
+                .then_with(|| left.1.cmp(&right.1))
+        });
         Ok(out)
     }
 

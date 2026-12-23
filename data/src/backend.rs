@@ -12,8 +12,10 @@ use crate::tier2::watch::{EchoGuard, Watcher};
 use crate::tier2::{FileEvent, FileEventKind, LoroDocument, LoroStore};
 use crate::tier3::IndexDb;
 use crate::tier3::graph::GraphIndex;
-use crate::types::{DocPath, DocumentSnapshot, NodeHandle, TypeName};
-use crate::vector::{VectorChunk, VectorHit, VectorIndex};
+use crate::types::{BlockId, DocPath, DocumentSnapshot, NodeHandle, TypeName};
+use crate::vector::{
+    BlockEmbedding, Embedder, EmbeddingSpec, PendingChunk, PendingDocChunks, VectorHit, chunk_hash,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedDocument {
@@ -28,8 +30,6 @@ pub struct DataBackend {
     pub(crate) store: LoroStore,
     pub(crate) index: IndexDb,
     pub(crate) graph: std::sync::Mutex<Option<GraphIndex>>,
-    pub(crate) vector_index:
-        std::sync::Mutex<Option<std::sync::Arc<crate::tier3::vector::SqliteVectorIndex>>>,
     pub(crate) folders: Vec<TypeFolder>,
     pub(crate) open: HashMap<DocPath, LoroDocument>,
     pub(crate) watcher: Option<Watcher>,
@@ -57,7 +57,6 @@ impl DataBackend {
             schema: Some(schema),
             index,
             graph: std::sync::Mutex::new(graph),
-            vector_index: std::sync::Mutex::new(None),
             folders,
             open: HashMap::new(),
             watcher: None,
@@ -479,50 +478,147 @@ impl DataBackend {
         self.index.search_full_text(query, limit)
     }
 
-    pub(crate) fn cached_vector_index(
-        &self,
-    ) -> Result<std::sync::Arc<crate::tier3::vector::SqliteVectorIndex>> {
-        let mut guard = self
-            .vector_index
-            .lock()
-            .map_err(|_| Error::Internal("vector index lock poisoned".into()))?;
-        if let Some(ref idx) = *guard {
-            return Ok(std::sync::Arc::clone(idx));
-        }
-        let idx = std::sync::Arc::new(crate::tier3::vector::SqliteVectorIndex::open(
-            self.index.clone(),
-        )?);
-        *guard = Some(std::sync::Arc::clone(&idx));
-        Ok(idx)
+    pub fn embedding_spec(&self) -> Result<Option<EmbeddingSpec>> {
+        self.index.embedding_spec()
     }
 
-    pub fn open_vector_index(&self) -> Result<Box<dyn VectorIndex>> {
-        Ok(Box::new(crate::tier3::vector::SqliteVectorIndex::open(
-            self.index.clone(),
-        )?))
+    pub fn configure_embeddings(&self, spec: &EmbeddingSpec) -> Result<bool> {
+        self.index.configure_embeddings(spec)
+    }
+
+    pub fn clear_embeddings(&self) -> Result<()> {
+        self.index.clear_embeddings()
+    }
+
+    /// Return blocks needing embeddings (and stale block ids) for `doc` or all indexed docs.
+    pub fn pending_embedding_chunks(
+        &self,
+        spec: &EmbeddingSpec,
+        doc: Option<&DocPath>,
+    ) -> Result<Vec<PendingDocChunks>> {
+        self.configure_embeddings(spec)?;
+        let docs: Vec<DocPath> = match doc {
+            Some(d) => vec![d.clone()],
+            None => self
+                .index
+                .list_documents()?
+                .into_iter()
+                .map(|(path, _, _)| DocPath::new(path))
+                .collect(),
+        };
+        let mut pending = Vec::new();
+        for d in docs {
+            let blocks = self.index.document_blocks(&d)?;
+            let known = crate::tier3::sqlite::read_chunk_hashes(&self.index, &d)?;
+            let mut live = HashSet::new();
+            let mut chunks = Vec::new();
+            for (block_id, text) in blocks {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let hash = chunk_hash(&text);
+                live.insert(block_id.clone());
+                if known.get(&block_id).map(String::as_str) != Some(hash.as_str()) {
+                    chunks.push(PendingChunk {
+                        block_id: BlockId::from(block_id),
+                        text,
+                        hash,
+                    });
+                }
+            }
+            let mut stale_block_ids: Vec<BlockId> = known
+                .keys()
+                .filter(|id| !live.contains(*id))
+                .map(|id| BlockId::from(id.as_str()))
+                .collect();
+            stale_block_ids.sort();
+            if !chunks.is_empty() || !stale_block_ids.is_empty() {
+                pending.push(PendingDocChunks {
+                    doc_path: d,
+                    chunks,
+                    stale_block_ids,
+                });
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Persist externally computed embeddings and remove stale block vectors for `doc`.
+    pub fn store_embeddings(
+        &self,
+        spec: &EmbeddingSpec,
+        doc: &DocPath,
+        upserts: &[BlockEmbedding],
+        stale_block_ids: &[BlockId],
+    ) -> Result<usize> {
+        let upsert_refs: Vec<(&str, &[f32], &str)> = upserts
+            .iter()
+            .map(|e| (e.block_id.as_str(), e.vector.as_slice(), e.hash.as_str()))
+            .collect();
+        let delete_refs: Vec<&str> = stale_block_ids.iter().map(BlockId::as_str).collect();
+        crate::tier3::sqlite::replace_document_vectors(
+            &self.index,
+            spec,
+            doc,
+            &upsert_refs,
+            &delete_refs,
+        )?;
+        Ok(upserts.len())
+    }
+
+    /// Embed all pending chunks for `doc` (or the whole index) using `embedder`.
+    pub fn embed_with(&self, embedder: &dyn Embedder, doc: Option<&DocPath>) -> Result<usize> {
+        let spec = embedder.spec();
+        let pending = self.pending_embedding_chunks(&spec, doc)?;
+        let mut embedded = 0usize;
+        for entry in pending {
+            if entry.chunks.is_empty() {
+                self.store_embeddings(&spec, &entry.doc_path, &[], &entry.stale_block_ids)?;
+                continue;
+            }
+            let texts: Vec<&str> = entry.chunks.iter().map(|c| c.text.as_str()).collect();
+            let vectors = embedder.embed_batch(&texts)?;
+            if vectors.len() != entry.chunks.len() {
+                return Err(Error::Embedding(format!(
+                    "embedder returned {} vectors for {} chunks in `{}`",
+                    vectors.len(),
+                    entry.chunks.len(),
+                    entry.doc_path
+                )));
+            }
+            let upserts: Vec<BlockEmbedding> = entry
+                .chunks
+                .into_iter()
+                .zip(vectors)
+                .map(|(chunk, vector)| BlockEmbedding {
+                    block_id: chunk.block_id,
+                    vector,
+                    hash: chunk.hash,
+                })
+                .collect();
+            embedded +=
+                self.store_embeddings(&spec, &entry.doc_path, &upserts, &entry.stale_block_ids)?;
+        }
+        Ok(embedded)
     }
 
     pub fn query_vectors(&self, query: &[f32], limit: usize) -> Result<Vec<VectorHit>> {
-        if query.len() != crate::vector::EMBEDDING_DIM {
-            return Err(Error::Invalid(format!(
-                "`vector` must have {} dimensions, got {}",
-                crate::vector::EMBEDDING_DIM,
-                query.len()
-            )));
-        }
-        Ok(crate::tier3::sqlite::search_vectors(&self.index, query, limit)?
-            .into_iter()
-            .map(|(doc, block, distance)| VectorHit {
-                handle: NodeHandle::block(doc, block),
-                distance,
-            })
-            .collect())
+        Ok(
+            crate::tier3::sqlite::search_vectors(&self.index, query, limit, None)?
+                .into_iter()
+                .map(|(doc, block, distance)| VectorHit {
+                    handle: NodeHandle::block(doc, block),
+                    distance,
+                })
+                .collect(),
+        )
     }
 
-    pub fn query_vectors_text(&self, text: &str, limit: usize) -> Result<Vec<VectorHit>> {
-        let index = self.cached_vector_index()?;
-        let query = index.embed(text)?;
-        index.search(&query, limit)
+    pub(crate) fn graph_neighbor_paths(&self, doc: &DocPath) -> Vec<String> {
+        self.with_graph_optional(|graph| graph.neighbor_paths(doc))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
     pub fn query(&self, request: &str) -> Result<Vec<serde_json::Value>> {
@@ -544,21 +640,6 @@ impl DataBackend {
 
     pub fn snapshot_of(&self, doc: &DocPath) -> Result<DocumentSnapshot> {
         self.open_doc(doc)?.snapshot()
-    }
-
-    pub fn derive_vectors(&self, doc: &DocPath, index: &dyn VectorIndex) -> Result<usize> {
-        let snapshot = self.load_existing(doc)?.snapshot;
-        let chunks: Vec<VectorChunk> = snapshot
-            .blocks
-            .iter()
-            .filter(|block| !block.text.trim().is_empty())
-            .map(|block| VectorChunk {
-                doc_path: doc.clone(),
-                block_id: block.id.clone(),
-                text: block.text.clone(),
-            })
-            .collect();
-        index.upsert_document(doc, &chunks)
     }
 
     pub fn snapshot_readonly(&self, doc: &DocPath) -> Result<DocumentSnapshot> {

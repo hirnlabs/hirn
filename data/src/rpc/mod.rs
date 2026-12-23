@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use crate::backend::DataBackend;
 use crate::error::{Error, Result};
 use crate::types::{BlockKind, DocPath, NodeHandle, PropertyValue, TypeName};
-use crate::vector::VectorIndex;
 
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -22,6 +21,7 @@ const METHOD_TABLE: &[(&str, &str, bool)] = &[
     ("deleteDoc", "data.doc.delete", true),
     ("changeType", "data.doc.changeType", true),
     ("query", "data.query", false),
+    ("retrieve", "data.retrieve", false),
     ("mutate", "data.mutate", true),
 ];
 
@@ -148,6 +148,7 @@ impl RpcServer {
             "data.doc.delete" => self.doc_delete(params),
             "data.doc.changeType" => self.doc_change_type(params),
             "data.query" => self.query(params),
+            "data.retrieve" => self.retrieve(params),
             "data.lint" => self.lint(params),
             "data.mutate" => self.mutate(params),
             "data.subscribe" => self.subscribe(params),
@@ -275,31 +276,33 @@ impl RpcServer {
             return Ok(json!({ "rows": backend.query_full_text(text, limit)? }));
         }
         if let Some(vector) = params.get("vector") {
-            let hits = if let Some(arr) = vector.as_array() {
-                let query: Vec<f32> = arr
-                    .iter()
-                    .map(|v| {
-                        v.as_f64().map(|n| n as f32).ok_or_else(|| {
-                            Error::Invalid("`vector` array must contain numbers".into())
-                        })
+            let arr = vector.as_array().ok_or_else(|| {
+                Error::Invalid(
+                    "`vector` must be a float array; embed query text in the host/client".into(),
+                )
+            })?;
+            let query: Vec<f32> = arr
+                .iter()
+                .map(|v| {
+                    v.as_f64().map(|n| n as f32).ok_or_else(|| {
+                        Error::Invalid("`vector` array must contain numbers".into())
                     })
-                    .collect::<Result<Vec<_>>>()?;
-                backend.query_vectors(&query, limit)?
-            } else if let Some(text) = vector.as_str() {
-                let index = backend.cached_vector_index()?;
-                drop(backend);
-                let query = index.embed(text)?;
-                index.search(&query, limit)?
-            } else {
-                return Err(Error::Invalid(
-                    "`vector` must be a query string or float array".into(),
-                ));
-            };
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let hits = backend.query_vectors(&query, limit)?;
             return Ok(json!({ "rows": hits }));
         }
         Err(Error::Invalid(
             "data.query needs one of `sql`, `graph`, `text`, `vector`".into(),
         ))
+    }
+
+    fn retrieve(&self, params: &Value) -> Result<Value> {
+        let query: crate::api::RetrieveQuery = serde_json::from_value(params.clone())
+            .map_err(|e| Error::Invalid(format!("invalid data.retrieve params: {e}")))?;
+        let backend = self.lock()?;
+        let hits = backend.retrieve(&query)?;
+        Ok(json!({ "hits": hits }))
     }
 
     fn lint(&self, params: &Value) -> Result<Value> {
@@ -570,7 +573,7 @@ mod tests {
     use crate::backend::DataBackend;
     use crate::tier3::sqlite;
     use crate::types::{DocPath, NodeHandle};
-    use crate::vector::EMBEDDING_DIM;
+    use crate::vector::EmbeddingSpec;
     use serde_json::{Value, json};
 
     fn setup() -> (tempfile::TempDir, RpcServer) {
@@ -661,18 +664,18 @@ mod tests {
 
         {
             let backend = server.backend.lock().unwrap();
-            let mut vec = vec![0.0f32; EMBEDDING_DIM];
-            vec[0] = 1.0;
+            let spec = EmbeddingSpec::new("test", 4).unwrap();
+            let vec = [1.0f32, 0.0, 0.0, 0.0];
             sqlite::replace_document_vectors(
                 backend.index(),
+                &spec,
                 &DocPath::new("notes/a.md"),
-                &[(blocks[0]["id"].as_str().unwrap(), vec, "test".into())],
+                &[(blocks[0]["id"].as_str().unwrap(), vec.as_slice(), "test")],
                 &[],
             )
             .unwrap();
         }
-        let mut query = vec![0.0f32; EMBEDDING_DIM];
-        query[0] = 1.0;
+        let query = vec![1.0f32, 0.0, 0.0, 0.0];
         let vec_rows = call(&server, "data.query", json!({ "vector": query, "limit": 1 }));
         assert_eq!(
             vec_rows["result"]["rows"][0]["handle"]["doc_path"],

@@ -661,32 +661,30 @@ fn vectors_round_trip_through_sqlite_vec() {
     db.derive_document(&note(), Some(&notes_type()), &snapshot, None)
         .unwrap();
 
-    let scalar = |first: f32, second: f32| {
-        let mut vector = vec![0.0f32; crate::EMBEDDING_DIM];
-        vector[0] = first;
-        vector[1] = second;
-        vector
-    };
+    let spec = crate::vector::EmbeddingSpec::new("test-model", 4).unwrap();
+    let v1 = [1.0f32, 0.0, 0.0, 0.0];
+    let v2 = [0.0f32, 1.0, 0.0, 0.0];
     replace_document_vectors(
         &db,
+        &spec,
         &note(),
         &[
-            ("aaaa", scalar(1.0, 0.0), "h1".into()),
-            ("bbbb", scalar(0.0, 1.0), "h2".into()),
+            ("aaaa", v1.as_slice(), "h1"),
+            ("bbbb", v2.as_slice(), "h2"),
         ],
         &[],
     )
     .unwrap();
 
-    let query = scalar(1.0, 0.0);
-    let hits = search_vectors(&db, &query, 2).unwrap();
+    let query = [1.0f32, 0.0, 0.0, 0.0];
+    let hits = search_vectors(&db, &query, 2, None).unwrap();
     assert_eq!(hits.len(), 2);
     let ids: Vec<&str> = hits.iter().map(|(_, id, _)| id.as_str()).collect();
     assert!(ids.contains(&"aaaa") && ids.contains(&"bbbb"));
-    assert_eq!(search_vectors(&db, &query, 1).unwrap().len(), 1);
+    assert_eq!(search_vectors(&db, &query, 1, None).unwrap().len(), 1);
 
     delete_vectors(&db, &note()).unwrap();
-    assert!(search_vectors(&db, &query, 2).unwrap().is_empty());
+    assert!(search_vectors(&db, &query, 2, None).unwrap().is_empty());
 }
 
 #[test]
@@ -975,11 +973,13 @@ fn rebuild_and_move_preserve_existing_vectors() {
         .find(|b| !b.text.trim().is_empty())
         .unwrap();
     let hash = crate::vector::chunk_hash(&block.text);
-    let emb = vec![0.25f32; crate::EMBEDDING_DIM];
+    let spec = crate::vector::EmbeddingSpec::new("test-model", 4).unwrap();
+    let emb = vec![0.25f32; 4];
     replace_document_vectors(
         backend.index(),
+        &spec,
         &from,
-        &[(block.id.as_str(), emb.clone(), hash.clone())],
+        &[(block.id.as_str(), emb.as_slice(), hash.as_str())],
         &[],
     )
     .unwrap();
@@ -987,16 +987,76 @@ fn rebuild_and_move_preserve_existing_vectors() {
     backend.rebuild_index_preserving_vectors().unwrap();
     let hashes = read_chunk_hashes(backend.index(), &from).unwrap();
     assert_eq!(hashes.get(block.id.as_str()), Some(&hash));
-    assert_eq!(search_vectors(backend.index(), &emb, 5).unwrap().len(), 1);
+    assert_eq!(search_vectors(backend.index(), &emb, 5, None).unwrap().len(), 1);
 
     backend.move_with_links(&from, &to, true).unwrap();
     assert!(read_chunk_hashes(backend.index(), &from).unwrap().is_empty());
     let moved_hashes = read_chunk_hashes(backend.index(), &to).unwrap();
     assert_eq!(moved_hashes.get(block.id.as_str()), Some(&hash));
-    let hits = search_vectors(backend.index(), &emb, 5).unwrap();
+    let hits = search_vectors(backend.index(), &emb, 5, None).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].0, to.as_str());
     assert_eq!(hits[0].1, block.id.as_str());
+}
+
+#[test]
+fn embedding_spec_switch_resets_vectors_and_clear_removes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "notes/schema.toml", NOTE_SCHEMA);
+    write_file(
+        dir.path(),
+        "notes/first.md",
+        "---\ntitle: First\n---\n\nBody paragraph.\n",
+    );
+    let mut backend = crate::DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+
+    let doc = DocPath::new("notes/first.md");
+    let loaded = backend.load_existing(&doc).unwrap();
+    let block = loaded
+        .snapshot
+        .blocks
+        .iter()
+        .find(|b| !b.text.trim().is_empty())
+        .unwrap();
+    let hash = crate::vector::chunk_hash(&block.text);
+
+    let spec4 = crate::vector::EmbeddingSpec::new("model-a", 4).unwrap();
+    let emb4 = [1.0f32, 0.0, 0.0, 0.0];
+    replace_document_vectors(
+        backend.index(),
+        &spec4,
+        &doc,
+        &[(block.id.as_str(), emb4.as_slice(), hash.as_str())],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(backend.embedding_spec().unwrap(), Some(spec4));
+    assert_eq!(read_chunk_hashes(backend.index(), &doc).unwrap().len(), 1);
+    assert_eq!(search_vectors(backend.index(), &emb4, 5, None).unwrap().len(), 1);
+
+    let spec8 = crate::vector::EmbeddingSpec::new("model-b", 8).unwrap();
+    let reset = backend.configure_embeddings(&spec8).unwrap();
+    assert!(reset);
+    assert_eq!(backend.embedding_spec().unwrap(), Some(spec8.clone()));
+    assert!(read_chunk_hashes(backend.index(), &doc).unwrap().is_empty());
+    let emb8 = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    assert!(search_vectors(backend.index(), &emb8, 5, None).unwrap().is_empty());
+
+    replace_document_vectors(
+        backend.index(),
+        &spec8,
+        &doc,
+        &[(block.id.as_str(), emb8.as_slice(), hash.as_str())],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(search_vectors(backend.index(), &emb8, 5, None).unwrap().len(), 1);
+
+    backend.clear_embeddings().unwrap();
+    assert_eq!(backend.embedding_spec().unwrap(), None);
+    assert!(read_chunk_hashes(backend.index(), &doc).unwrap().is_empty());
+    assert!(search_vectors(backend.index(), &emb8, 5, None).unwrap().is_empty());
 }
 
 #[test]

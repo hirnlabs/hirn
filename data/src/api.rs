@@ -4,6 +4,7 @@ mod find;
 mod links;
 mod lint;
 mod mutate;
+pub mod retrieve;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -14,7 +15,7 @@ use crate::backend::{DataBackend, markdown_files, project_documents};
 use crate::error::{Error, Result};
 use crate::tier1::schema::schema_fingerprint;
 use crate::types::DocPath;
-use crate::vector::VectorIndex;
+use crate::vector::Embedder;
 
 pub use find::{FindHit, FindQuery};
 pub use links::{LinkRewrite, MoveReport};
@@ -22,6 +23,7 @@ pub use lint::{
     LintFinding, LintFixAction, LintFixReport, LintReport, LintSeverity, ProjectLintFinding,
 };
 pub use mutate::{NewDocumentRequest, NewDocumentResult, SetOutcome};
+pub use retrieve::{RetrieveHit, RetrieveMode, RetrieveQuery};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadLine {
@@ -149,6 +151,8 @@ pub struct SummaryReport {
 pub struct DoctorReport {
     pub healthy: bool,
     pub freshness: FreshnessReport,
+    pub embedding_model: Option<String>,
+    pub embedding_dim: Option<usize>,
     pub vectors: usize,
     pub embeddable_blocks: usize,
     pub orphaned_crdt_docs: Vec<String>,
@@ -299,16 +303,14 @@ impl DataBackend {
         })
     }
 
-    pub fn rebuild_index_with_vectors(
+    pub fn rebuild_index_with_embedder(
         &mut self,
-        vectors: &dyn VectorIndex,
+        embedder: &dyn Embedder,
     ) -> Result<RebuildReport> {
         let vectors_before = self.index.vector_count()?;
         let documents = self.rebuild_index()?;
-        for doc in project_documents(&self.root)? {
-            self.derive_vectors(&doc, vectors)?;
-        }
-        let vectors_after = vectors.len()?;
+        self.embed_with(embedder, None)?;
+        let vectors_after = self.index.vector_count()?;
         let embeddable_blocks = self.index.embeddable_block_count()?;
         Ok(RebuildReport {
             documents,
@@ -464,6 +466,11 @@ impl DataBackend {
 
     pub fn doctor(&self) -> Result<DoctorReport> {
         let freshness = self.check_freshness()?;
+        let spec = self.embedding_spec()?;
+        let (embedding_model, embedding_dim) = match &spec {
+            Some(s) => (Some(s.model.clone()), Some(s.dim)),
+            None => (None, None),
+        };
         let vectors = self.index.vector_count()?;
         let embeddable_blocks = self.index.embeddable_block_count()?;
         let audit = self.store.audit(&self.root)?;
@@ -485,14 +492,14 @@ impl DataBackend {
             ));
         }
         let mut warnings = Vec::new();
-        if vectors == 0 && embeddable_blocks > 0 {
-            warnings.push(format!(
-                "vector index is empty; run `rebuild` to embed {embeddable_blocks} block(s)"
-            ));
+        if spec.is_none() && embeddable_blocks > 0 {
+            warnings.push("embeddings not configured (FTS5, SQL, and graph are active)".into());
         }
         Ok(DoctorReport {
             healthy: issues.is_empty(),
             freshness,
+            embedding_model,
+            embedding_dim,
             vectors,
             embeddable_blocks,
             orphaned_crdt_docs: audit.orphaned_crdt_docs,
@@ -500,15 +507,6 @@ impl DataBackend {
             issues,
             warnings,
         })
-    }
-
-    /// Embed new or changed blocks, returning the number of chunks embedded.
-    pub fn embed_pending(&mut self, vectors: &dyn VectorIndex) -> Result<usize> {
-        let mut embedded = 0usize;
-        for doc in project_documents(&self.root)? {
-            embedded += self.derive_vectors(&doc, vectors)?;
-        }
-        Ok(embedded)
     }
 }
 

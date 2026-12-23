@@ -12,6 +12,10 @@ use crate::tier1::schema::TypeFolder;
 use crate::types::{
     Block, BlockId, DocPath, DocumentSnapshot, NodeHandle, PropertyType, PropertyValue, TypeName,
 };
+use crate::vector::EmbeddingSpec;
+
+const META_EMBEDDING_MODEL: &str = "embedding_model";
+const META_EMBEDDING_DIM: &str = "embedding_dim";
 
 /// Shared handle to `<project>/.hirn/index.db` (base tables, FTS5, typed views, `sqlite-vec`).
 #[derive(Clone)]
@@ -135,6 +139,30 @@ impl IndexDb {
         })
     }
 
+    /// Return the active embedding spec when `vec_blocks` and its metadata exist.
+    pub fn embedding_spec(&self) -> Result<Option<EmbeddingSpec>> {
+        let conn = self.lock()?;
+        embedding_spec_conn(&conn)
+    }
+
+    /// Ensure `vec_blocks` matches `spec`, recreating it and clearing hashes on mismatch.
+    /// Returns `Ok(true)` if the table was created or rebuilt, `Ok(false)` if unchanged.
+    pub fn configure_embeddings(&self, spec: &EmbeddingSpec) -> Result<bool> {
+        self.write_tx(|tx| ensure_vector_table_tx(tx, spec))
+    }
+
+    /// Drop `vec_blocks`, clear `chunk_hashes`, and remove stored embedding metadata.
+    pub fn clear_embeddings(&self) -> Result<()> {
+        self.write_tx(|tx| {
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS vec_blocks;
+                 DELETE FROM chunk_hashes;
+                 DELETE FROM index_meta WHERE key IN ('embedding_model', 'embedding_dim');",
+            )?;
+            Ok(())
+        })
+    }
+
     /// Move a document's embeddings and chunk hashes to a new path.
     pub fn move_vectors(&mut self, from: &DocPath, to: &DocPath) -> Result<()> {
         if from == to {
@@ -142,20 +170,23 @@ impl IndexDb {
         }
         self.write_tx(|tx| {
             delete_doc_vectors(tx, to)?;
-            // `vec0` virtual tables do not support `UPDATE` or `INSERT ... SELECT` reliably.
-            let vectors: Vec<(String, Vec<u8>)> = {
-                let mut stmt =
-                    tx.prepare("SELECT block_id, embedding FROM vec_blocks WHERE doc_path = ?1")?;
-                let rows = stmt.query_map(params![from.as_str()], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            for (block_id, embedding) in vectors {
-                tx.execute(
-                    "INSERT INTO vec_blocks (doc_path, block_id, embedding) VALUES (?1, ?2, ?3)",
-                    params![to.as_str(), block_id, embedding],
-                )?;
+            if has_vec_blocks(tx)? {
+                // `vec0` virtual tables do not support `UPDATE` or `INSERT ... SELECT` reliably.
+                let vectors: Vec<(String, Vec<u8>)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT block_id, embedding FROM vec_blocks WHERE doc_path = ?1",
+                    )?;
+                    let rows = stmt.query_map(params![from.as_str()], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                for (block_id, embedding) in vectors {
+                    tx.execute(
+                        "INSERT INTO vec_blocks (doc_path, block_id, embedding) VALUES (?1, ?2, ?3)",
+                        params![to.as_str(), block_id, embedding],
+                    )?;
+                }
             }
             tx.execute(
                 "INSERT INTO chunk_hashes (doc_path, block_id, hash)
@@ -169,6 +200,7 @@ impl IndexDb {
 
     pub fn delete_document(&mut self, doc: &DocPath) -> Result<()> {
         self.write_tx(|tx| {
+            let has_vec = has_vec_blocks(tx)?;
             tx.execute(
                 "DELETE FROM blocks_fts
                  WHERE rowid IN (SELECT id FROM blocks WHERE doc_path = ?1)",
@@ -182,6 +214,9 @@ impl IndexDb {
                 "chunk_hashes",
                 "document_files",
             ] {
+                if table == "vec_blocks" && !has_vec {
+                    continue;
+                }
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE doc_path = ?1"),
                     params![doc.as_str()],
@@ -207,6 +242,9 @@ impl IndexDb {
 
     pub fn vector_count(&self) -> Result<usize> {
         let conn = self.lock()?;
+        if !has_vec_blocks(&conn)? {
+            return Ok(0);
+        }
         let count: i64 = conn.query_row("SELECT count(*) FROM vec_blocks", [], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
@@ -229,9 +267,65 @@ impl IndexDb {
 
     pub fn vector_doc_paths(&self) -> Result<Vec<String>> {
         let conn = self.lock()?;
+        if !has_vec_blocks(&conn)? {
+            return Ok(Vec::new());
+        }
         let mut stmt = conn.prepare("SELECT DISTINCT doc_path FROM vec_blocks ORDER BY doc_path")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn document_blocks(&self, doc: &DocPath) -> Result<Vec<(String, String)>> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare("SELECT block_id, text FROM blocks WHERE doc_path = ?1 ORDER BY position")?;
+        let rows = stmt.query_map(params![doc.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn block_text(&self, doc: &DocPath, block_id: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT text FROM blocks WHERE doc_path = ?1 AND block_id = ?2",
+                params![doc.as_str(), block_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn block_context(
+        &self,
+        doc: &DocPath,
+        block_id: &str,
+        window: usize,
+    ) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let Some(pos) = conn
+            .query_row(
+                "SELECT position FROM blocks WHERE doc_path = ?1 AND block_id = ?2",
+                params![doc.as_str(), block_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let span = i64::try_from(window).unwrap_or(i64::MAX);
+        let lo = pos.saturating_sub(span);
+        let hi = pos.saturating_add(span);
+        let mut stmt = conn.prepare(
+            "SELECT text FROM blocks
+             WHERE doc_path = ?1 AND position BETWEEN ?2 AND ?3
+             ORDER BY position",
+        )?;
+        let rows = stmt.query_map(params![doc.as_str(), lo, hi], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let parts: Vec<String> = rows.collect::<std::result::Result<_, _>>()?;
+        Ok(Some(parts.join("\n\n")))
     }
 
     pub fn file_fingerprints(&self) -> Result<HashMap<String, FileFingerprint>> {
@@ -494,12 +588,6 @@ fn init(conn: &Connection) -> Result<()> {
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         ) WITHOUT ROWID;
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS vec_blocks USING vec0(
-            doc_path TEXT partition key,
-            block_id TEXT,
-            embedding float[384] distance_metric=cosine
-        );
         ",
     )?;
     Ok(())
@@ -654,37 +742,139 @@ fn encode_vector(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+fn has_vec_blocks(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_blocks')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn read_meta_conn(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM index_meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn write_meta_conn(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO index_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+fn validate_embedding_spec(spec: &EmbeddingSpec) -> Result<String> {
+    let model = spec.model.trim();
+    if model.is_empty() {
+        return Err(Error::Invalid(
+            "embedding model name must not be empty".into(),
+        ));
+    }
+    if spec.dim == 0 {
+        return Err(Error::Invalid("embedding dimension must be > 0".into()));
+    }
+    Ok(model.to_string())
+}
+
+fn embedding_spec_conn(conn: &Connection) -> Result<Option<EmbeddingSpec>> {
+    if !has_vec_blocks(conn)? {
+        return Ok(None);
+    }
+    let Some(model) = read_meta_conn(conn, META_EMBEDDING_MODEL)? else {
+        return Ok(None);
+    };
+    let Some(dim_raw) = read_meta_conn(conn, META_EMBEDDING_DIM)? else {
+        return Ok(None);
+    };
+    let dim = dim_raw
+        .parse::<usize>()
+        .map_err(|e| Error::Embedding(format!("invalid stored embedding_dim `{dim_raw}`: {e}")))?;
+    Ok(Some(EmbeddingSpec::new(model, dim)?))
+}
+
+fn ensure_vector_table_tx(tx: &rusqlite::Transaction<'_>, spec: &EmbeddingSpec) -> Result<bool> {
+    let model = validate_embedding_spec(spec)?;
+    if let Some(current) = embedding_spec_conn(tx)?
+        && current.model == model
+        && current.dim == spec.dim
+    {
+        return Ok(false);
+    }
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS vec_blocks;
+         DELETE FROM chunk_hashes;",
+    )?;
+    tx.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE vec_blocks USING vec0(
+             doc_path TEXT partition key,
+             block_id TEXT,
+             embedding float[{}] distance_metric=cosine
+         );",
+        spec.dim
+    ))?;
+    write_meta_conn(tx, META_EMBEDDING_MODEL, &model)?;
+    write_meta_conn(tx, META_EMBEDDING_DIM, &spec.dim.to_string())?;
+    Ok(true)
+}
+
 fn delete_doc_vectors(tx: &rusqlite::Transaction<'_>, doc: &DocPath) -> Result<()> {
-    for table in ["vec_blocks", "chunk_hashes"] {
+    if has_vec_blocks(tx)? {
         tx.execute(
-            &format!("DELETE FROM {table} WHERE doc_path = ?1"),
+            "DELETE FROM vec_blocks WHERE doc_path = ?1",
             params![doc.as_str()],
         )?;
     }
+    tx.execute(
+        "DELETE FROM chunk_hashes WHERE doc_path = ?1",
+        params![doc.as_str()],
+    )?;
     Ok(())
 }
 
 fn delete_chunk_rows(tx: &rusqlite::Transaction<'_>, doc: &DocPath, block_id: &str) -> Result<()> {
-    for table in ["vec_blocks", "chunk_hashes"] {
+    if has_vec_blocks(tx)? {
         tx.execute(
-            &format!("DELETE FROM {table} WHERE doc_path = ?1 AND block_id = ?2"),
+            "DELETE FROM vec_blocks WHERE doc_path = ?1 AND block_id = ?2",
             params![doc.as_str(), block_id],
         )?;
     }
+    tx.execute(
+        "DELETE FROM chunk_hashes WHERE doc_path = ?1 AND block_id = ?2",
+        params![doc.as_str(), block_id],
+    )?;
     Ok(())
 }
 
-/// Atomically upsert changed embeddings/hashes and remove stale chunks for a document.
-pub(crate) fn replace_document_vectors(
+/// Atomically ensure `vec_blocks` matches `spec`, upsert changed embeddings/hashes,
+/// and remove stale chunks for a document.
+pub fn replace_document_vectors(
     db: &IndexDb,
+    spec: &EmbeddingSpec,
     doc: &DocPath,
-    upserts: &[(&str, Vec<f32>, String)],
+    upserts: &[(&str, &[f32], &str)],
     deletes: &[&str],
 ) -> Result<()> {
+    validate_embedding_spec(spec)?;
+    for (block_id, embedding, _) in upserts {
+        if embedding.len() != spec.dim {
+            return Err(Error::Embedding(format!(
+                "embedding for block `{block_id}` has {} dimensions, expected {}",
+                embedding.len(),
+                spec.dim
+            )));
+        }
+    }
     if upserts.is_empty() && deletes.is_empty() {
         return Ok(());
     }
     db.write_tx(|tx| {
+        ensure_vector_table_tx(tx, spec)?;
         for (block_id, embedding, hash) in upserts {
             tx.execute(
                 "DELETE FROM vec_blocks WHERE doc_path = ?1 AND block_id = ?2",
@@ -707,20 +897,70 @@ pub(crate) fn replace_document_vectors(
     })
 }
 
-pub fn search_vectors(db: &IndexDb, query: &[f32], k: usize) -> Result<Vec<(String, String, f32)>> {
+pub fn search_vectors(
+    db: &IndexDb,
+    query: &[f32],
+    k: usize,
+    allowed_docs: Option<&HashSet<String>>,
+) -> Result<Vec<(String, String, f32)>> {
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(set) = allowed_docs
+        && set.is_empty()
+    {
+        return Ok(Vec::new());
+    }
     let conn = db.lock()?;
+    let Some(spec) = embedding_spec_conn(&conn)? else {
+        return Ok(Vec::new());
+    };
+    if query.len() != spec.dim {
+        return Err(Error::Embedding(format!(
+            "query embedding has {} dimensions, expected {}",
+            query.len(),
+            spec.dim
+        )));
+    }
+    let total: i64 = conn.query_row("SELECT count(*) FROM vec_blocks", [], |row| row.get(0))?;
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let total_usize = usize::try_from(total).unwrap_or(0);
+    let fetch_k = match allowed_docs {
+        Some(_) => k.saturating_mul(5).max(k).min(total_usize),
+        None => k.min(total_usize),
+    };
     let mut stmt = conn.prepare(
         "SELECT doc_path, block_id, distance
          FROM vec_blocks
          WHERE embedding MATCH ?1 AND k = ?2
          ORDER BY distance",
     )?;
-    let rows = stmt.query_map(params![encode_vector(query), k as i64], |row| {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    let rows = stmt.query_map(params![encode_vector(query), fetch_k as i64], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, f32>(2)?,
+        ))
     })?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
+    let mut out = Vec::new();
+    for row in rows {
+        let hit = row?;
+        if let Some(set) = allowed_docs
+            && !set.contains(&hit.0)
+        {
+            continue;
+        }
+        out.push(hit);
+        if out.len() >= k {
+            break;
+        }
+    }
+    Ok(out)
 }
 
+#[cfg(test)]
 pub fn delete_vectors(db: &IndexDb, doc: &DocPath) -> Result<()> {
     db.write_tx(|tx| delete_doc_vectors(tx, doc))
 }
@@ -1098,6 +1338,7 @@ mod tests {
     #[test]
     fn move_vectors_replaces_stale_destination_vectors() {
         let mut db = IndexDb::open_in_memory().unwrap();
+        let spec = crate::vector::EmbeddingSpec::new("test-model", 384).unwrap();
         let a = DocPath::new("a.md");
         let b = DocPath::new("b.md");
 
@@ -1106,13 +1347,14 @@ mod tests {
         let mut emb_b = vec![0.0_f32; 384];
         emb_b[1] = 1.0;
 
-        replace_document_vectors(&db, &a, &[("blk_a", emb_a.clone(), "ha".into())], &[]).unwrap();
-        replace_document_vectors(&db, &b, &[("blk_b_stale", emb_b, "hb".into())], &[]).unwrap();
+        replace_document_vectors(&db, &spec, &a, &[("blk_a", emb_a.as_slice(), "ha")], &[]).unwrap();
+        replace_document_vectors(&db, &spec, &b, &[("blk_b_stale", emb_b.as_slice(), "hb")], &[])
+            .unwrap();
 
         db.move_vectors(&a, &b).unwrap();
 
         assert_eq!(db.vector_count().unwrap(), 1);
-        let hits = search_vectors(&db, &emb_a, 10).unwrap();
+        let hits = search_vectors(&db, &emb_a, 10, None).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, "b.md");
         assert_eq!(hits[0].1, "blk_a");

@@ -325,3 +325,93 @@ fn unknown_methods_and_bad_envelopes_are_errors() {
         codes::INVALID_REQUEST
     );
 }
+
+#[test]
+fn retrieve_serves_keyword_and_hybrid_and_query_rejects_string_vector() {
+    let dir = fixture(&[("notes/schema.toml", NOTE_SCHEMA), ("notes/note.md", NOTE)]);
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+
+    let server = RpcServer::new(backend);
+
+    let rejected = call(&server, 1, "data.query", json!({ "vector": "transport" }));
+    assert_eq!(rejected["error"]["code"], codes::INVALID_PARAMS);
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("float array"),
+        "{rejected}"
+    );
+
+    let kw = result(call(
+        &server,
+        2,
+        "data.retrieve",
+        json!({ "text": "transport", "mode": "keyword", "limit": 5 }),
+    ));
+    let hits = kw["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["doc_path"], "notes/note.md");
+    assert_eq!(hits[0]["fts_rank"], 1);
+    assert!(hits[0].get("vector_rank").is_none());
+
+    let fallback = result(call(
+        &server,
+        3,
+        "data.retrieve",
+        json!({
+            "text": "transport",
+            "vector": [1.0, 0.0, 0.0, 0.0],
+            "mode": "hybrid",
+            "limit": 5
+        }),
+    ));
+    let fallback_hits = fallback["hits"].as_array().unwrap();
+    assert_eq!(fallback_hits.len(), 1);
+    assert_eq!(fallback_hits[0]["doc_path"], "notes/note.md");
+    assert_eq!(fallback_hits[0]["fts_rank"], 1);
+    assert!(fallback_hits[0].get("vector_rank").is_none());
+
+    // Now configure embeddings and verify hybrid fusion includes both legs.
+    drop(server);
+    let backend = DataBackend::open(dir.path()).unwrap();
+    let spec = hirn_data::EmbeddingSpec::new("test", 4).unwrap();
+    let pending = backend.pending_embedding_chunks(&spec, None).unwrap();
+    assert_eq!(pending.len(), 1);
+    let doc_pending = &pending[0];
+    let embeddings: Vec<hirn_data::BlockEmbedding> = doc_pending
+        .chunks
+        .iter()
+        .map(|chunk| hirn_data::BlockEmbedding {
+            block_id: chunk.block_id.clone(),
+            vector: if chunk.text.contains("transport") {
+                vec![1.0, 0.0, 0.0, 0.0]
+            } else {
+                vec![0.0, 1.0, 0.0, 0.0]
+            },
+            hash: chunk.hash.clone(),
+        })
+        .collect();
+    backend
+        .store_embeddings(&spec, &doc_pending.doc_path, &embeddings, &doc_pending.stale_block_ids)
+        .unwrap();
+
+    let server = RpcServer::new(backend);
+    let hybrid = result(call(
+        &server,
+        4,
+        "data.retrieve",
+        json!({
+            "text": "transport",
+            "vector": [1.0, 0.0, 0.0, 0.0],
+            "mode": "hybrid",
+            "limit": 5
+        }),
+    ));
+    let hybrid_hits = hybrid["hits"].as_array().unwrap();
+    assert!(!hybrid_hits.is_empty());
+    assert_eq!(hybrid_hits[0]["doc_path"], "notes/note.md");
+    assert_eq!(hybrid_hits[0]["fts_rank"], 1);
+    assert_eq!(hybrid_hits[0]["vector_rank"], 1);
+}

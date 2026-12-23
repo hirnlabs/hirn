@@ -11,7 +11,7 @@ Source of truth stored as human-readable files (Markdown, `schema.toml`) directl
 Loro CRDT overlay persisted in a dedicated SQLite WAL database (`.hirn/crdt.db`) for every Markdown file initialized, rebuilt, or watched, separate from disposable Tier 3 indices.
 
 **Queryable Indices (Tier 3)**:
-Derived, recomputable indices built from Tier 1 at rest and Tier 2 for open/changed documents: SQLite (`.hirn/index.db`: typed views, contentless FTS5, `sqlite-vec` embeddings) and Grafeo (`.hirn/graph.grafeo`: openCypher/GQL graph traversal).
+Derived, recomputable indices built from Tier 1 at rest and Tier 2 for open/changed documents: SQLite (`.hirn/index.db`: typed views, contentless FTS5, optional host-provided `sqlite-vec` embeddings local per device) and Grafeo (`.hirn/graph.grafeo`: openCypher/GQL graph traversal).
 
 **Grafeo**:
 Embedded pure-Rust graph database engine modeling relationships, wikilinks, and multi-hop queries. Persisted at `.hirn/graph.grafeo`.

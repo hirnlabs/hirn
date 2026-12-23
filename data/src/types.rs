@@ -449,13 +449,6 @@ impl ProjectLayout {
     pub fn crdt_db(&self) -> PathBuf {
         self.hirn_dir().join("crdt.db")
     }
-
-    pub fn models_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".hirn")
-            .join("models")
-    }
 }
 
 pub(crate) fn is_ignored_dir(name: &str) -> bool {

@@ -515,7 +515,7 @@ fn mv_rewrites_wikilinks_markdown_and_frontmatter_links() {
         "notes/03-third.md",
         "---\ntitle: Third\nstatus: done\n---\n# Third\n\n## Notes\n\n[[notes/renamed]] and [renamed](notes/renamed.md).\n",
     );
-    assert!(run(dir.path(), &["rebuild", "--no-vectors"]).status.success());
+    assert!(run(dir.path(), &["rebuild"]).status.success());
 
     let preview = run(dir.path(), &["mv", "notes/renamed.md", "notes/again.md"]);
     assert_eq!(preview.status.code(), Some(1));
@@ -535,7 +535,7 @@ fn mv_rewrites_wikilinks_markdown_and_frontmatter_links() {
         "tasks/schema.toml",
         "required = [\"title\"]\nfilename = \"{slug}.md\"\n\n[properties.title]\ntype = \"string\"\n",
     );
-    assert!(run(dir.path(), &["rebuild", "--no-vectors"]).status.success());
+    assert!(run(dir.path(), &["rebuild"]).status.success());
     let crossed = run(
         dir.path(),
         &["mv", "notes/again.md", "tasks/from-notes.md", "--apply", "--json"],
@@ -623,7 +623,7 @@ fn rebuild_handles_drift_and_preserves_markdown() {
     assert!(stderr(&stale).contains("rebuild"));
 
     let before = bytes(dir.path());
-    let rebuilt = run(dir.path(), &["rebuild", "--no-vectors", "--json"]);
+    let rebuilt = run(dir.path(), &["rebuild", "--json"]);
     assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
     assert_eq!(before, bytes(dir.path()), "rebuild rewrote Markdown");
     assert_eq!(json(&rebuilt)["documents"], 2);
