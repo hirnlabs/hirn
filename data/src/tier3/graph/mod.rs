@@ -1,37 +1,24 @@
 //! Grafeo graph tier: `<project>/.hirn/graph.grafeo`.
-//!
-//! Nodes are `:Document { path, title, type, is_ghost }` and `:Block { id,
-//! kind }`. Edges are `:LINKS_TO` from `[[wikilinks]]` plus typed edges from
-//! frontmatter references. Missing link targets become ghost documents so
-//! incoming backlinks survive (HIR-73 resolution).
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use grafeo::GrafeoDB;
-use grafeo::Value;
+use grafeo::{GrafeoDB, Value};
 
 use crate::error::{Error, Result};
-use crate::tier1::links::normalize_doc_path;
+use crate::tier1::links::{ExtractedLink, normalize_doc_path};
 use crate::types::{Block, DocPath, TypeName};
 
-pub use crate::tier1::links::{ExtractedLink, extract_links};
-
-/// The graph index for one project.
 pub struct GraphIndex {
     db: GrafeoDB,
 }
 
 impl GraphIndex {
-    /// Try to open or create `<project>/.hirn/graph.grafeo` once.
+    /// Open or create `<project>/.hirn/graph.grafeo` once (fails with `GraphLocked` if busy).
     pub fn try_open(project_root: impl AsRef<Path>) -> Result<Self> {
-        let root = project_root.as_ref();
-        let hirn_dir = root.join(".hirn");
-        if !hirn_dir.exists() {
-            std::fs::create_dir_all(&hirn_dir).map_err(|e| Error::io(&hirn_dir, e))?;
-        }
-        let graph_path = hirn_dir.join("graph.grafeo");
-        let db = GrafeoDB::open(&graph_path).map_err(|error| {
+        let hirn_dir = project_root.as_ref().join(".hirn");
+        std::fs::create_dir_all(&hirn_dir).map_err(|e| Error::io(&hirn_dir, e))?;
+        let db = GrafeoDB::open(hirn_dir.join("graph.grafeo")).map_err(|error| {
             let message = error.to_string();
             if message.contains("locked by another process") {
                 Error::GraphLocked(message)
@@ -42,37 +29,13 @@ impl GraphIndex {
         Ok(Self { db })
     }
 
-    /// Open or create `<project>/.hirn/graph.grafeo`.
-    pub fn open(project_root: impl AsRef<Path>) -> Result<Self> {
-        let root = project_root.as_ref();
-        // Grafeo takes an exclusive process lock on its file. Two CLI
-        // invocations are allowed to overlap, so wait briefly for the writer
-        // to finish instead of failing the whole command.
-        let mut last_error = None;
-        for _ in 0..50 {
-            match Self::try_open(root) {
-                Ok(db) => return Ok(db),
-                Err(Error::GraphLocked(message)) => {
-                    last_error = Some(Error::GraphLocked(message));
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| Error::Graph("could not open graph".into())))
-    }
-
-    /// An in-memory graph, for tests.
-    pub fn in_memory() -> Self {
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Self {
         Self {
             db: GrafeoDB::new_in_memory(),
         }
     }
 
-    /// Index `Document.path` and `Block.doc_path` so per-document lookups do
-    /// not scan the graph.
-    ///
-    /// Safe to call on every open: Grafeo keeps the index once created.
     pub fn ensure_indexes(&self) -> Result<()> {
         if !self.db.has_property_index("path") {
             self.db.create_property_index("path")?;
@@ -83,17 +46,8 @@ impl GraphIndex {
         Ok(())
     }
 
-    /// The underlying engine handle.
-    pub fn engine(&self) -> &GrafeoDB {
-        &self.db
-    }
-
-    /// Replace one document's node properties, owned block nodes and outgoing
-    /// edges.
-    ///
-    /// Inbound edges are deliberately preserved: another document's backlink
-    /// to this one must survive a re-index. The source node is updated in
-    /// place rather than deleted.
+    /// Replace a document's properties, owned blocks, and outgoing edges while
+    /// keeping inbound backlinks intact.
     pub fn reindex_document(
         &mut self,
         doc: &DocPath,
@@ -127,17 +81,18 @@ impl GraphIndex {
                 [
                     (
                         "anchor",
-                        Value::from(link.anchor.clone().unwrap_or_default()),
+                        Value::from(link.anchor.as_deref().unwrap_or_default()),
                     ),
-                    ("alias", Value::from(link.alias.clone().unwrap_or_default())),
+                    (
+                        "alias",
+                        Value::from(link.alias.as_deref().unwrap_or_default()),
+                    ),
                 ],
             )?;
         }
         self.clean_orphan_ghosts()
     }
 
-    /// Delete one document's node, its owned `:Block` nodes, and every edge
-    /// touching them. Ghost targets that no longer have a backlink go too.
     pub fn delete_document(&mut self, doc: &DocPath) -> Result<()> {
         self.delete_owned_blocks(doc)?;
         if let Some(id) = self.find_document(doc)? {
@@ -146,22 +101,14 @@ impl GraphIndex {
         self.clean_orphan_ghosts()
     }
 
-    /// Remove every node and edge, for a full rebuild.
     pub fn clear(&mut self) -> Result<()> {
-        let result = self
-            .db
-            .execute_language("MATCH (n) RETURN id(n) AS id", "cypher", None)?;
-        for id in collect_u64_ids(result.rows()) {
+        for id in self.query_ids("MATCH (n) RETURN id(n) AS id", HashMap::new())? {
             self.db.detach_delete_node(grafeo::NodeId::new(id))?;
         }
         Ok(())
     }
 
-    /// Run an openCypher query and return the rows as JSON.
-    ///
-    /// Tier 3 is read-only. Grafeo has no statement read-only flag, so reject
-    /// the write clauses before execution. String literals are skipped so a
-    /// pattern or title containing `DELETE` stays queryable.
+    /// Run a read-only openCypher query and return rows as JSON objects.
     pub fn query(&self, cypher: &str) -> Result<Vec<serde_json::Value>> {
         reject_cypher_writes(cypher)?;
         let result = self.db.execute_language(cypher, "cypher", None)?;
@@ -177,74 +124,86 @@ impl GraphIndex {
         Ok(out)
     }
 
+    fn query_ids(&self, cypher: &str, params: HashMap<String, Value>) -> Result<Vec<u64>> {
+        let result = if params.is_empty() {
+            self.db.execute_language(cypher, "cypher", None)?
+        } else {
+            self.db.execute_with_params(cypher, params)?
+        };
+        Ok(result
+            .rows()
+            .iter()
+            .filter_map(|row| match row.first() {
+                Some(Value::Int64(id)) => u64::try_from(*id).ok(),
+                _ => None,
+            })
+            .collect())
+    }
+
     fn find_document(&self, doc: &DocPath) -> Result<Option<grafeo::NodeId>> {
-        let mut params = HashMap::new();
-        params.insert("path".to_string(), Value::from(doc.as_str()));
-        let result = self.db.execute_with_params(
+        let params = HashMap::from([("path".to_string(), Value::from(doc.as_str()))]);
+        let ids = self.query_ids(
             "MATCH (d:Document {path: $path}) RETURN id(d) AS id LIMIT 1",
             params,
         )?;
-        let Some(row) = result.rows().first() else {
-            return Ok(None);
-        };
-        Ok(match row.first() {
-            Some(Value::Int64(id)) => Some(grafeo::NodeId::new(u64::try_from(*id).unwrap_or(0))),
-            _ => None,
-        })
+        Ok(ids.into_iter().next().map(grafeo::NodeId::new))
     }
 
     fn delete_outgoing_edges(&mut self, node: grafeo::NodeId) -> Result<()> {
-        let mut params = HashMap::new();
-        params.insert("id".to_string(), Value::from(node.0 as i64));
-        let result = self.db.execute_with_params(
+        let params = HashMap::from([("id".to_string(), Value::from(node.0 as i64))]);
+        for id in self.query_ids(
             "MATCH (d) WHERE id(d) = $id MATCH (d)-[r]->() RETURN id(r) AS id",
             params,
-        )?;
-        for id in collect_u64_ids(result.rows()) {
+        )? {
             self.db.delete_edge(grafeo::EdgeId::new(id))?;
         }
         Ok(())
     }
 
     fn delete_owned_blocks(&mut self, doc: &DocPath) -> Result<()> {
-        let mut params = HashMap::new();
-        params.insert("path".to_string(), Value::from(doc.as_str()));
-        let result = self.db.execute_with_params(
-            "MATCH (b:Block {doc_path: $path}) RETURN id(b) AS id",
-            params,
-        )?;
-        for id in collect_u64_ids(result.rows()) {
+        let params = HashMap::from([("path".to_string(), Value::from(doc.as_str()))]);
+        for id in self.query_ids("MATCH (b:Block {doc_path: $path}) RETURN id(b) AS id", params)? {
             self.db.detach_delete_node(grafeo::NodeId::new(id))?;
         }
         Ok(())
     }
 
-    /// Delete ghost documents that no longer have any edge.
     fn clean_orphan_ghosts(&mut self) -> Result<()> {
-        let result = self.db.execute_language(
-            "MATCH (d:Document {is_ghost: true}) RETURN id(d) AS id",
-            "cypher",
-            None,
-        )?;
-        for id in collect_u64_ids(result.rows()) {
-            let mut params = HashMap::new();
-            params.insert("id".to_string(), Value::from(id as i64));
-            let degree = self.db.execute_with_params(
-                "MATCH (d)-[r]-() WHERE id(d) = $id RETURN count(r) AS n",
-                params,
-            )?;
-            let connected = degree
-                .rows()
-                .first()
-                .and_then(|row| row.first())
-                .and_then(|value| match value {
-                    Value::Int64(n) => Some(*n),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            if connected == 0 {
-                self.db.detach_delete_node(grafeo::NodeId::new(id))?;
+        let orphan_ids = match self.query_ids(
+            "MATCH (d:Document {is_ghost: true}) WHERE NOT (d)--() RETURN id(d) AS id",
+            HashMap::new(),
+        ) {
+            Ok(ids) => ids,
+            Err(_) => {
+                // Fallback if Grafeo rejects pattern negation in WHERE.
+                let mut orphans = Vec::new();
+                for id in self.query_ids(
+                    "MATCH (d:Document {is_ghost: true}) RETURN id(d) AS id",
+                    HashMap::new(),
+                )? {
+                    let params = HashMap::from([("id".to_string(), Value::from(id as i64))]);
+                    let degree = self.db.execute_with_params(
+                        "MATCH (d)-[r]-() WHERE id(d) = $id RETURN count(r) AS n",
+                        params,
+                    )?;
+                    let connected = degree
+                        .rows()
+                        .first()
+                        .and_then(|row| row.first())
+                        .and_then(|value| match value {
+                            Value::Int64(n) => Some(*n),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    if connected == 0 {
+                        orphans.push(id);
+                    }
+                }
+                orphans
             }
+        };
+        for id in orphan_ids {
+            self.db.detach_delete_node(grafeo::NodeId::new(id))?;
         }
         Ok(())
     }
@@ -256,46 +215,27 @@ impl GraphIndex {
         title: Option<&str>,
         ghost: bool,
     ) -> Result<grafeo::NodeId> {
+        let title_val = Value::from(title.unwrap_or_else(|| doc.stem()));
+        let type_val = Value::from(type_name.map(TypeName::as_str).unwrap_or_default());
         if let Some(existing) = self.find_document(doc)? {
             if !ghost {
                 self.db
                     .set_node_property(existing, "is_ghost", Value::from(false))?;
-                self.db.set_node_property(
-                    existing,
-                    "type",
-                    Value::from(type_name.map(TypeName::as_str).unwrap_or_default()),
-                )?;
-                self.db.set_node_property(
-                    existing,
-                    "title",
-                    Value::from(title.unwrap_or_else(|| doc.stem())),
-                )?;
+                self.db.set_node_property(existing, "type", type_val)?;
+                self.db.set_node_property(existing, "title", title_val)?;
             }
             return Ok(existing);
         }
-        let id = self.db.create_node_with_props(
+        Ok(self.db.create_node_with_props(
             &["Document"],
             [
                 ("path", Value::from(doc.as_str())),
-                ("title", Value::from(title.unwrap_or_else(|| doc.stem()))),
-                (
-                    "type",
-                    Value::from(type_name.map(TypeName::as_str).unwrap_or_default()),
-                ),
+                ("title", title_val),
+                ("type", type_val),
                 ("is_ghost", Value::from(ghost)),
             ],
-        )?;
-        Ok(id)
+        )?)
     }
-}
-
-fn collect_u64_ids(rows: &[Vec<Value>]) -> Vec<u64> {
-    rows.iter()
-        .filter_map(|row| match row.first() {
-            Some(Value::Int64(id)) => u64::try_from(*id).ok(),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Reject openCypher write clauses, ignoring string literals.
@@ -306,30 +246,27 @@ fn reject_cypher_writes(cypher: &str) -> Result<()> {
     let mut cleaned = String::with_capacity(cypher.len());
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    for character in cypher.chars() {
+    for ch in cypher.chars() {
         if let Some(active) = quote {
             if escaped {
                 escaped = false;
-            } else if character == '\\' {
+            } else if ch == '\\' {
                 escaped = true;
-            } else if character == active {
+            } else if ch == active {
                 quote = None;
             }
             cleaned.push(' ');
-            continue;
-        }
-        if character == '\'' || character == '"' {
-            quote = Some(character);
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
             cleaned.push(' ');
         } else {
-            cleaned.push(character.to_ascii_uppercase());
+            cleaned.push(ch.to_ascii_uppercase());
         }
     }
-    let tokens: Vec<&str> = cleaned
-        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
-        .filter(|token| !token.is_empty())
-        .collect();
-    if tokens.iter().any(|token| WRITE_CLAUSES.contains(token)) {
+    if cleaned
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .any(|token| !token.is_empty() && WRITE_CLAUSES.contains(&token))
+    {
         return Err(Error::Invalid(
             "Tier 3 graph queries are read-only: write clauses are not permitted".into(),
         ));

@@ -1,11 +1,4 @@
-//! The filesystem watcher: external edits, debounced, with echo suppression.
-//!
-//! `notify` watches the project root recursively, skipping `.hirn/` and
-//! `.git/`. Raw events are coalesced for [`DEBOUNCE`] before the callback sees
-//! them, so a single editor save that produces several filesystem events is
-//! delivered once. Writes this process performed are hash-tracked in
-//! [`EchoGuard`] so the watcher does not turn its own write-back into an
-//! external edit (HIR-82 resolution).
+//! Filesystem watcher: debounced external Markdown edits with echo suppression.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,60 +12,46 @@ use notify::{Event, EventKind, RecursiveMode, Watcher as NotifyWatcher};
 use crate::error::{Error, Result};
 use crate::types::DocPath;
 
-/// One external change the watcher decided to report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEvent {
-    /// Project-relative path of the changed file.
     pub path: DocPath,
-    /// How the file changed.
     pub kind: FileEventKind,
 }
 
-/// The kind of change, reduced to what Tier 2 acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileEventKind {
-    /// A new Markdown file appeared.
     Created,
-    /// An existing file changed.
     Modified,
-    /// A file was deleted or moved away.
     Removed,
 }
 
-/// External change debounce.
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
 
-/// Hash of the bytes this process last wrote to a path.
-///
-/// The watcher compares every incoming change against this so its own
-/// write-back never re-enters as an external edit.
+/// Tracks `(path, content hash)` pairs written by this process so its own
+/// write-backs are ignored when echoed by the filesystem watcher.
 #[derive(Debug, Clone, Default)]
 pub struct EchoGuard {
-    expected: Arc<Mutex<HashSet<String>>>,
+    expected: Arc<Mutex<HashSet<(PathBuf, blake3::Hash)>>>,
 }
 
 impl EchoGuard {
-    /// Record that this process is about to write `contents` to `path`.
+    fn key(path: &Path, contents: &str) -> (PathBuf, blake3::Hash) {
+        (path.to_path_buf(), blake3::hash(contents.as_bytes()))
+    }
+
     pub fn expect(&self, path: &Path, contents: &str) {
-        let hash = blake3::hash(contents.as_bytes()).to_hex().to_string();
-        let key = format!("{}#{}", path.display(), hash);
         if let Ok(mut guard) = self.expected.lock() {
-            guard.insert(key);
+            guard.insert(Self::key(path, contents));
         }
     }
 
-    /// Whether the current file content matches an expected write.
     pub fn consume_echo(&self, path: &Path, contents: &str) -> bool {
-        let hash = blake3::hash(contents.as_bytes()).to_hex().to_string();
-        let key = format!("{}#{}", path.display(), hash);
-        match self.expected.lock() {
-            Ok(mut guard) => guard.remove(&key),
-            Err(_) => false,
-        }
+        self.expected
+            .lock()
+            .is_ok_and(|mut guard| guard.remove(&Self::key(path, contents)))
     }
 }
 
-/// A running recursive watch over a project root.
 pub struct Watcher {
     root: PathBuf,
     inner: notify::RecommendedWatcher,
@@ -81,9 +60,6 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Start watching `root`, delivering debounced `.md` changes to `on_event`.
-    ///
-    /// The callback runs on the watcher's worker thread; it must not block.
     pub fn start(
         root: impl AsRef<Path>,
         on_event: impl Fn(FileEvent) + Send + 'static,
@@ -91,15 +67,12 @@ impl Watcher {
         Self::start_with_debounce(root, DEBOUNCE, on_event)
     }
 
-    /// Start watching with an explicit debounce interval.
     pub fn start_with_debounce(
         root: impl AsRef<Path>,
         debounce: Duration,
         on_event: impl Fn(FileEvent) + Send + 'static,
     ) -> Result<Self> {
-        // `notify` reports absolute paths on Windows even when it was given a
-        // relative watch root. Resolve the root first so `strip_prefix` matches
-        // and a relative `--project` does not silently drop every event.
+        // `notify` emits absolute paths on Windows even for relative roots.
         let root = std::path::absolute(root.as_ref()).map_err(|e| {
             Error::Invalid(format!(
                 "cannot resolve watcher root {}: {e}",
@@ -122,10 +95,9 @@ impl Watcher {
                 if !is_markdown(&path) || is_ignored(&base, &path) {
                     continue;
                 }
-                let Ok(relative) = path.strip_prefix(&base) else {
-                    continue;
-                };
-                let _ = sender.send((relative.to_path_buf(), kind));
+                if let Ok(relative) = path.strip_prefix(&base) {
+                    let _ = sender.send((relative.to_path_buf(), kind));
+                }
             }
         })
         .map_err(|e| Error::Invalid(format!("watcher unavailable for {}: {e}", root.display())))?;
@@ -172,12 +144,6 @@ impl Watcher {
         })
     }
 
-    /// The watched root.
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Stop watching and join the debounce worker.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.inner.unwatch(&self.root);
@@ -193,7 +159,6 @@ impl Drop for Watcher {
     }
 }
 
-/// Collapse the events one path emitted into the single kind worth reporting.
 fn merge_kinds(previous: FileEventKind, next: FileEventKind) -> FileEventKind {
     match (previous, next) {
         (_, FileEventKind::Removed) => FileEventKind::Removed,

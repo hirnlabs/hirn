@@ -1,347 +1,446 @@
-//! Persistence of Loro documents at `<project>/.hirn/docs/<path>.loro`.
-//!
-//! Only documents that are opened, subscribed or changed have state here.
-//! Bulk indexing parses Markdown without creating a snapshot.
-//!
-//! Deltas append as uniquely named files next to the snapshot. `watch`
-//! periodically folds them into a fresh snapshot. Compaction is never implicit
-//! in a mutation: two processes would otherwise race to overwrite snapshots.
-//!
-//! The journal is deliberately lock-free across processes. Every save appends
-//! a uniquely named delta, and only the deltas a process actually folded into
-//! its snapshot are removed during compaction. A delta written concurrently by
-//! another process therefore survives, replays idempotently on the next load,
-//! and merges through Loro.
+//! Persistence of Loro documents in `<project>/.hirn/crdt.db` (SQLite WAL).
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{Error, Result};
 use crate::types::{DocPath, ProjectLayout};
 
 use super::doc::LoroDocument;
 
-/// Orphaned CRDT files and stale temp artifacts found under `.hirn/docs/`.
+/// Auto-compact once this many incremental deltas accumulate for a document.
+pub const AUTO_COMPACT_DELTA_COUNT: usize = 32;
+/// Auto-compact once total delta payload reaches 64 KiB for a document.
+pub const AUTO_COMPACT_DELTA_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Default)]
 pub(crate) struct StorageAudit {
-    pub(crate) orphaned_loro: Vec<String>,
+    pub(crate) orphaned_crdt_docs: Vec<String>,
     pub(crate) orphaned_deltas: Vec<String>,
-    pub(crate) stale_temp_files: Vec<String>,
 }
 
-/// Loads and saves per-document Loro state.
+/// Loads, saves, and compacts per-document Loro state in `.hirn/crdt.db`.
+#[derive(Clone)]
 pub struct LoroStore {
-    layout: ProjectLayout,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl LoroStore {
-    /// Wrap a project root.
-    pub fn new(root: impl AsRef<Path>) -> Self {
-        Self {
-            layout: ProjectLayout::new(root.as_ref().to_path_buf()),
-        }
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let layout = ProjectLayout::new(root.as_ref().to_path_buf());
+        let hirn_dir = layout.hirn_dir();
+        std::fs::create_dir_all(&hirn_dir).map_err(|e| Error::io(&hirn_dir, e))?;
+        let conn = Connection::open_with_flags(
+            layout.crdt_db(),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        init_schema(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
-    /// The project layout this store writes into.
-    pub fn layout(&self) -> &ProjectLayout {
-        &self.layout
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| Error::Sqlite("crdt.db connection lock poisoned".into()))
     }
 
-    /// Where a document's snapshot lives.
-    pub fn path_for(&self, doc: &DocPath) -> PathBuf {
-        self.layout.loro_path(doc)
+    fn write_tx<T>(&self, f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
     }
 
-    /// Load a document, replaying any appended delta files.
-    ///
-    /// A missing snapshot yields an empty document; the caller decides whether
-    /// that means "not yet projected" or "deleted".
     pub fn load(&self, doc: &DocPath) -> Result<LoroDocument> {
-        let path = self.path_for(doc);
-        let document = if path.exists() {
-            let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-            LoroDocument::import(&bytes)?
-        } else {
-            LoroDocument::new()
-        };
-        let mut folded = Vec::new();
-        for delta in self.delta_paths(doc)? {
-            let bytes = std::fs::read(&delta).map_err(|e| Error::io(&delta, e))?;
-            document.apply_updates(&bytes)?;
-            folded.push(delta);
-        }
-        document.set_loaded_deltas(folded);
-        // Everything just replayed is already on disk; a later save should not
-        // append those operations again.
-        document.mark_saved();
-        Ok(document)
+        let conn = self.lock()?;
+        load_with_conn(&conn, doc.as_str())
     }
 
-    /// Persist a document.
-    ///
-    /// A document with no snapshot gets one; otherwise every save appends an
-    /// incremental delta. Compaction is maintenance work (`watch`) rather than
-    /// an implicit side effect of a mutation, so two processes never race to
-    /// overwrite each other's snapshot.
+    /// Persist a document, appending incremental deltas and auto-compacting in
+    /// the same transaction when the delta threshold is reached.
     pub fn save(&self, doc: &DocPath, document: &LoroDocument) -> Result<()> {
-        let path = self.path_for(doc);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
+        let key = doc.as_str();
+        self.write_tx(|tx| {
+            let existing_row: Option<Option<Vec<u8>>> = tx
+                .query_row(
+                    "SELECT pending_updates FROM crdt_docs WHERE doc_key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let (loaded_max_id, base) = document.journal_snapshot();
+            if existing_row.is_none() {
+                insert_snapshot(tx, key, document, false)?;
+                if loaded_max_id > 0 {
+                    tx.execute(
+                        "DELETE FROM crdt_deltas WHERE doc_key = ?1 AND id <= ?2",
+                        params![key, loaded_max_id],
+                    )?;
+                }
+                document.set_journal(0, true);
+                return Ok(());
+            }
+            let existing_pending = existing_row.flatten();
 
-        if !path.exists() {
-            let folded = document.loaded_deltas();
-            write_snapshot_and_prune(&path, document, folded)?;
-            return Ok(());
-        }
+            let mut new_max_id = loaded_max_id;
+            let mut version_changed = false;
+            if document.version_vector() != base {
+                let bytes = document.export_updates(&base)?;
+                tx.execute(
+                    "INSERT INTO crdt_deltas (doc_key, payload, created_at)
+                     VALUES (?1, ?2, unixepoch())",
+                    params![key, bytes],
+                )?;
+                new_max_id = loaded_max_id.max(tx.last_insert_rowid());
+                version_changed = true;
+            }
 
-        // Append only operations added since the snapshot or the last delta.
-        // Re-exporting the snapshot history from a fresh process can create
-        // duplicate list elements when two processes merge.
-        let base = document.saved_version();
-        if document.version_vector() == base {
-            return Ok(());
-        }
-        let delta_path = self.new_delta_path(doc);
-        let bytes = document.export_updates(&base)?;
-        write_atomic(&delta_path, &bytes)?;
-        document.remember_loaded_delta(delta_path);
-        document.mark_saved();
-        Ok(())
+            let local_pending = document.export_pending_updates()?;
+            match (existing_pending.is_some(), local_pending.as_deref()) {
+                (false, None) => {}
+                (false, Some(pending_bytes)) => {
+                    tx.execute(
+                        "UPDATE crdt_docs SET pending_updates = ?2, updated_at = unixepoch()
+                         WHERE doc_key = ?1",
+                        params![key, pending_bytes],
+                    )?;
+                }
+                (true, local_opt) => {
+                    let merged = load_with_conn(tx, key)?;
+                    if let Some(bytes) = local_opt {
+                        merged.apply_updates(bytes)?;
+                    }
+                    let resolved_pending = merged.export_pending_updates()?;
+                    tx.execute(
+                        "UPDATE crdt_docs SET pending_updates = ?2, updated_at = unixepoch()
+                         WHERE doc_key = ?1",
+                        params![key, resolved_pending.as_deref()],
+                    )?;
+                }
+            }
+
+            let (count, total_bytes): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0)
+                 FROM crdt_deltas WHERE doc_key = ?1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if (count as usize >= AUTO_COMPACT_DELTA_COUNT
+                || total_bytes as usize >= AUTO_COMPACT_DELTA_BYTES)
+                && compact_with_conn(tx, key)?
+            {
+                document.set_journal(0, true);
+            } else if version_changed {
+                document.set_journal(new_max_id, true);
+            }
+            Ok(())
+        })
     }
 
     /// Create the first snapshot only if no process has created one yet.
-    ///
-    /// Two CLI processes can open the same cold document at the same time. A
-    /// hard link publishes one fully written snapshot; the loser reloads it
-    /// instead of writing an independent history.
     pub fn create_snapshot_if_absent(
         &self,
         doc: &DocPath,
         document: &LoroDocument,
     ) -> Result<bool> {
-        use std::io::ErrorKind;
-
-        let path = self.path_for(doc);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
-        // Publish a fully written file with a hard link, which fails atomically
-        // if another process already created the snapshot. A direct `create_new`
-        // would expose a partially written snapshot to a concurrent reader.
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "document.loro".to_string());
-        let tmp = path.with_file_name(format!(".{name}.{}.tmp", nanoid::nanoid!(8)));
-        let bytes = document.export_snapshot()?;
-        write_atomic(&tmp, &bytes)?;
-        let created = match std::fs::hard_link(&tmp, &path) {
-            Ok(()) => true,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
-            Err(error) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(Error::io(&path, error));
-            }
-        };
-        let _ = std::fs::remove_file(&tmp);
+        let key = doc.as_str();
+        let created = self.write_tx(|tx| insert_snapshot(tx, key, document, true))?;
         if created {
-            document.clear_loaded_deltas();
-            document.mark_saved();
+            document.set_journal(0, true);
         }
         Ok(created)
     }
 
-    /// True when a snapshot or delta journal exists for the document.
-    ///
-    /// Bulk indexing uses this to decide whether a file already has CRDT
-    /// state. Untouched Markdown is derived directly and never gets a `.loro`.
     pub fn has_state(&self, doc: &DocPath) -> Result<bool> {
-        Ok(self.path_for(doc).exists() || !self.delta_paths(doc)?.is_empty())
+        let key = doc.as_str();
+        let conn = self.lock()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM crdt_docs WHERE doc_key = ?1)
+                 OR EXISTS(SELECT 1 FROM crdt_deltas WHERE doc_key = ?1)",
+            params![key],
+            |row| row.get(0),
+        )?)
     }
 
-    /// True when a document has delta files waiting to be folded.
-    pub fn needs_compaction(&self, doc: &DocPath) -> Result<bool> {
-        Ok(!self.delta_paths(doc)?.is_empty())
-    }
-
-    /// Fold all deltas this process can see into a fresh snapshot.
-    ///
-    /// Returns false when there was nothing to compact. Deltas appended by a
-    /// concurrent writer after [`Self::load`] are not in `loaded_deltas`, so
-    /// they survive and replay on the next load.
+    /// Fold all visible deltas for `doc` into a fresh snapshot atomically.
     pub fn compact(&self, doc: &DocPath) -> Result<bool> {
-        let document = self.load(doc)?;
-        let folded = document.loaded_deltas();
-        if folded.is_empty() {
-            return Ok(false);
-        }
-        let path = self.path_for(doc);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
-        write_snapshot_and_prune(&path, &document, folded)?;
-        Ok(true)
+        let key = doc.as_str();
+        self.write_tx(|tx| compact_with_conn(tx, key))
     }
 
-    /// Delete a document's snapshot and deltas.
+    pub fn compact_all(&self) -> Result<usize> {
+        let keys = {
+            let conn = self.lock()?;
+            query_strings(&conn, "SELECT DISTINCT doc_key FROM crdt_deltas")?
+        };
+        let mut compacted = 0;
+        for key in keys {
+            if self.compact(&DocPath::new(key))? {
+                compacted += 1;
+            }
+        }
+        Ok(compacted)
+    }
+
     pub fn remove(&self, doc: &DocPath) -> Result<()> {
-        let path = self.path_for(doc);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| Error::io(&path, e))?;
-        }
-        for delta in self.delta_paths(doc)? {
-            let _ = std::fs::remove_file(delta);
-        }
-        Ok(())
+        let key = doc.as_str();
+        self.write_tx(|tx| {
+            tx.execute("DELETE FROM crdt_deltas WHERE doc_key = ?1", params![key])?;
+            tx.execute("DELETE FROM crdt_docs WHERE doc_key = ?1", params![key])?;
+            Ok(())
+        })
     }
 
-    /// Move a document's snapshot and deltas to a new document path.
     pub fn move_document(&self, from: &DocPath, to: &DocPath) -> Result<()> {
-        let from_base = self.path_for(from);
-        let to_base = self.path_for(to);
-        if let Some(parent) = to_base.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        let (from_key, to_key) = (from.as_str(), to.as_str());
+        if from_key == to_key {
+            return Ok(());
         }
-        if from_base.exists() {
-            std::fs::rename(&from_base, &to_base).map_err(|e| Error::io(&from_base, e))?;
-        }
-        let folded = self.delta_paths(from)?;
-        for delta in folded {
-            let suffix = delta
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| {
-                    name.strip_prefix(
-                        from_base
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or_default(),
-                    )
-                })
-                .unwrap_or("");
-            let target = PathBuf::from(format!("{}{}", to_base.to_string_lossy(), suffix));
-            std::fs::rename(&delta, &target).map_err(|e| Error::io(&delta, e))?;
-        }
+        self.write_tx(|tx| {
+            tx.execute("DELETE FROM crdt_deltas WHERE doc_key = ?1", params![to_key])?;
+            tx.execute("DELETE FROM crdt_docs WHERE doc_key = ?1", params![to_key])?;
+            tx.execute(
+                "UPDATE crdt_docs SET doc_key = ?2 WHERE doc_key = ?1",
+                params![from_key, to_key],
+            )?;
+            tx.execute(
+                "UPDATE crdt_deltas SET doc_key = ?2 WHERE doc_key = ?1",
+                params![from_key, to_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 
-    /// Scan `.hirn/docs/` for orphaned `.loro` snapshots, orphaned deltas, and stale temp files.
     pub(crate) fn audit(&self, root: &Path) -> Result<StorageAudit> {
+        let conn = self.lock()?;
         let mut out = StorageAudit::default();
-        let docs_dir = self.layout.docs_dir();
-        if !docs_dir.exists() {
-            return Ok(out);
+
+        let doc_keys = query_strings(&conn, "SELECT doc_key FROM crdt_docs ORDER BY doc_key")?;
+        let live_keys: HashSet<String> = doc_keys.iter().cloned().collect();
+        for key in doc_keys {
+            if !DocPath::new(&key).to_fs_path(root).exists() {
+                out.orphaned_crdt_docs.push(key);
+            }
         }
-        let mut stack = vec![docs_dir.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).map_err(|e| Error::io(&dir, e))? {
-                let entry = entry.map_err(|e| Error::io(&dir, e))?;
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.ends_with(".tmp") {
-                    out.stale_temp_files.push(path.display().to_string());
-                } else if name.ends_with(".delta") {
-                    let base = name.split(".loro.").next().unwrap_or(&name);
-                    let parent = path.parent().unwrap_or(Path::new(""));
-                    if !parent.join(format!("{base}.loro")).exists() {
-                        out.orphaned_deltas.push(path.display().to_string());
-                    }
-                } else if let Some(stem) = name.strip_suffix(".loro") {
-                    let parent = path.parent().unwrap_or(Path::new(""));
-                    let relative = parent
-                        .strip_prefix(&docs_dir)
-                        .map(|relative| relative.join(stem))
-                        .unwrap_or_else(|_| Path::new(stem).to_path_buf());
-                    if !root.join(relative).exists() {
-                        out.orphaned_loro.push(path.display().to_string());
-                    }
-                }
+
+        for key in query_strings(
+            &conn,
+            "SELECT DISTINCT doc_key FROM crdt_deltas ORDER BY doc_key",
+        )? {
+            if !live_keys.contains(&key) {
+                out.orphaned_deltas.push(key);
             }
         }
         Ok(out)
     }
-
-    fn new_delta_path(&self, doc: &DocPath) -> PathBuf {
-        self.path_for(doc)
-            .with_extension(format!("loro.{}.delta", nanoid::nanoid!(8)))
-    }
-
-    fn delta_paths(&self, doc: &DocPath) -> Result<Vec<PathBuf>> {
-        let base = self.path_for(doc);
-        let Some(parent) = base.parent() else {
-            return Ok(Vec::new());
-        };
-        if !parent.exists() {
-            return Ok(Vec::new());
-        }
-        let prefix = base
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let mut deltas = Vec::new();
-        for entry in std::fs::read_dir(parent).map_err(|e| Error::io(parent, e))? {
-            let entry = entry.map_err(|e| Error::io(parent, e))?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(&prefix) && name.ends_with(".delta") {
-                deltas.push(entry.path());
-            }
-        }
-        deltas.sort();
-        Ok(deltas)
-    }
 }
 
-/// Write a fresh snapshot and remove only the deltas this process replayed into
-/// it. Any delta written concurrently by another process survives and merges on
-/// the next load.
-fn write_snapshot_and_prune(
-    path: &Path,
+fn init_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+
+         CREATE TABLE IF NOT EXISTS crdt_docs (
+             doc_key         TEXT PRIMARY KEY,
+             snapshot        BLOB NOT NULL,
+             pending_updates BLOB,
+             updated_at      INTEGER NOT NULL DEFAULT (unixepoch())
+         );
+
+         CREATE TABLE IF NOT EXISTS crdt_deltas (
+             id              INTEGER PRIMARY KEY AUTOINCREMENT,
+             doc_key         TEXT NOT NULL,
+             payload         BLOB NOT NULL,
+             created_at      INTEGER NOT NULL DEFAULT (unixepoch())
+         );
+         CREATE INDEX IF NOT EXISTS idx_crdt_deltas_doc ON crdt_deltas(doc_key, id);",
+    )?;
+    Ok(())
+}
+
+fn insert_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
     document: &LoroDocument,
-    folded: Vec<PathBuf>,
-) -> Result<()> {
-    let bytes = document.export_snapshot()?;
-    write_atomic(path, &bytes)?;
-    for delta in folded {
-        match std::fs::remove_file(&delta) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::io(&delta, error)),
-        }
-    }
-    document.clear_loaded_deltas();
-    document.mark_saved();
-    Ok(())
+    or_ignore: bool,
+) -> Result<bool> {
+    let snapshot = document.export_snapshot()?;
+    let pending = document.export_pending_updates()?;
+    let verb = if or_ignore {
+        "INSERT OR IGNORE"
+    } else {
+        "INSERT"
+    };
+    let changed = tx.execute(
+        &format!(
+            "{verb} INTO crdt_docs (doc_key, snapshot, pending_updates, updated_at)
+             VALUES (?1, ?2, ?3, unixepoch())"
+        ),
+        params![key, snapshot, pending],
+    )?;
+    Ok(changed == 1)
 }
 
-/// Write bytes to `path` through a uniquely named temporary file, fsync and
-/// rename. Unique names make concurrent writers safe: no two processes share a
-/// temporary path.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "hirn".to_string());
-    let tmp = parent.join(format!(".{name}.{}.tmp", nanoid::nanoid!(8)));
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| Error::io(&tmp, e))?;
-        file.write_all(bytes).map_err(|e| Error::io(&tmp, e))?;
-        file.sync_all().map_err(|e| Error::io(&tmp, e))?;
+fn compact_with_conn(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<bool> {
+    let document = load_with_conn(tx, key)?;
+    let (max_id, _) = document.journal_snapshot();
+    if max_id == 0 {
+        return Ok(false);
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        Error::io(path, e)
-    })?;
-    Ok(())
+    let snapshot = document.export_snapshot()?;
+    let pending = document.export_pending_updates()?;
+    tx.execute(
+        "INSERT OR REPLACE INTO crdt_docs (doc_key, snapshot, pending_updates, updated_at)
+         VALUES (?1, ?2, ?3, unixepoch())",
+        params![key, snapshot, pending],
+    )?;
+    tx.execute(
+        "DELETE FROM crdt_deltas WHERE doc_key = ?1 AND id <= ?2",
+        params![key, max_id],
+    )?;
+    Ok(true)
+}
+
+fn query_strings(conn: &Connection, sql: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+fn load_with_conn(conn: &Connection, key: &str) -> Result<LoroDocument> {
+    let row: Option<(Vec<u8>, Option<Vec<u8>>)> = conn
+        .query_row(
+            "SELECT snapshot, pending_updates FROM crdt_docs WHERE doc_key = ?1",
+            params![key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let document = match row {
+        Some((snapshot, pending)) => {
+            let doc = LoroDocument::import(&snapshot)?;
+            if let Some(pending_bytes) = pending {
+                doc.apply_updates(&pending_bytes)?;
+            }
+            doc
+        }
+        None => LoroDocument::new(),
+    };
+
+    let mut stmt =
+        conn.prepare("SELECT id, payload FROM crdt_deltas WHERE doc_key = ?1 ORDER BY id ASC")?;
+    let mut rows = stmt.query(params![key])?;
+    let mut max_id = 0i64;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let payload: Vec<u8> = row.get(1)?;
+        document.apply_updates(&payload)?;
+        max_id = max_id.max(id);
+    }
+    document.set_journal(max_id, true);
+    Ok(document)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LoroStore;
+    use crate::tier2::LoroDocument;
+    use crate::types::{BlockKind, DocPath, PropertyValue};
+
+    #[test]
+    fn concurrent_save_preserves_other_process_pending_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LoroStore::open(dir.path()).unwrap();
+        let doc = DocPath::new("note.md");
+
+        let peer_a = LoroDocument::new();
+        peer_a.append_block(BlockKind::Paragraph, "initial").unwrap();
+        let base = peer_a.export_snapshot().unwrap();
+        let vv0 = peer_a.version_vector();
+
+        peer_a.set_block_text_at(0, "step 1").unwrap();
+        let delta_1 = peer_a.export_updates(&vv0).unwrap();
+        let vv1 = peer_a.version_vector();
+
+        peer_a.set_block_text_at(0, "step 2").unwrap();
+        let delta_2 = peer_a.export_updates(&vv1).unwrap();
+
+        store.save(&doc, &LoroDocument::import(&base).unwrap()).unwrap();
+
+        let handle_1 = store.load(&doc).unwrap();
+        let handle_2 = store.load(&doc).unwrap();
+
+        handle_1.apply_updates(&delta_2).unwrap();
+        assert!(handle_1.export_pending_updates().unwrap().is_some());
+        store.save(&doc, &handle_1).unwrap();
+
+        handle_2
+            .set_property("status", &PropertyValue::String("edited".into()))
+            .unwrap();
+        store.save(&doc, &handle_2).unwrap();
+
+        let loaded = store.load(&doc).unwrap();
+        assert!(loaded.export_pending_updates().unwrap().is_some());
+
+        loaded.apply_updates(&delta_1).unwrap();
+        assert!(loaded.export_pending_updates().unwrap().is_none());
+        let snap = loaded.snapshot().unwrap();
+        assert_eq!(snap.blocks[0].text, "step 2");
+        assert_eq!(
+            snap.property("status"),
+            Some(&PropertyValue::String("edited".into()))
+        );
+
+        store.save(&doc, &loaded).unwrap();
+        let resolved = store.load(&doc).unwrap();
+        assert!(resolved.export_pending_updates().unwrap().is_none());
+        let resolved_snap = resolved.snapshot().unwrap();
+        assert_eq!(resolved_snap.blocks[0].text, "step 2");
+        assert_eq!(
+            resolved_snap.property("status"),
+            Some(&PropertyValue::String("edited".into()))
+        );
+    }
+
+    #[test]
+    fn move_document_overwrites_orphaned_destination_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LoroStore::open(dir.path()).unwrap();
+        let a = DocPath::new("a.md");
+        let b = DocPath::new("b.md");
+
+        let doc_a = LoroDocument::new();
+        doc_a.append_block(BlockKind::Paragraph, "content a").unwrap();
+        store.save(&a, &doc_a).unwrap();
+
+        let doc_b = LoroDocument::new();
+        doc_b.append_block(BlockKind::Paragraph, "content b").unwrap();
+        store.save(&b, &doc_b).unwrap();
+        doc_b.set_block_text_at(0, "content b delta").unwrap();
+        store.save(&b, &doc_b).unwrap();
+
+        store.move_document(&a, &b).unwrap();
+
+        assert!(!store.has_state(&a).unwrap());
+        let loaded_b = store.load(&b).unwrap();
+        let snap_b = loaded_b.snapshot().unwrap();
+        assert_eq!(snap_b.blocks.len(), 1);
+        assert_eq!(snap_b.blocks[0].text, "content a");
+    }
 }

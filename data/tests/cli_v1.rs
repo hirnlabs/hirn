@@ -1,12 +1,11 @@
-//! Binary-level coverage for the v1 `hirn-data` surface.
-//!
-//! The tests spawn the real binary against throwaway projects. Keep this file
-//! behaviour-oriented: each command gets one small fixture and one assertion
-//! about what a user or agent sees.
+//! Binary-level tests for `hirn-data`.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use common::{fixture, write_file};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -82,38 +81,31 @@ refs:
 Nested body only.
 ";
 
-fn write(root: &Path, relative: &str, contents: &str) {
-    let path = root.join(relative);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, contents).unwrap();
+fn note_fixture() -> TempDir {
+    fixture(&[
+        ("notes/schema.toml", SCHEMA),
+        ("notes/01-first.md", FIRST),
+        ("notes/02-second.md", SECOND),
+    ])
 }
 
-fn fixture() -> TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "notes/schema.toml", SCHEMA);
-    write(dir.path(), "notes/01-first.md", FIRST);
-    write(dir.path(), "notes/02-second.md", SECOND);
-    dir
+fn cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.arg("--project")
+        .arg(dir)
+        .arg("--log-level")
+        .arg("error")
+        .args(args);
+    c
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    cmd(dir, args).output().unwrap()
 }
 
 fn init(dir: &Path) {
     let output = run(dir, &["init"]);
-    assert!(
-        output.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .arg("--project")
-        .arg(dir)
-        .arg("--log-level")
-        .arg("error")
-        .args(args)
-        .output()
-        .unwrap()
+    assert!(output.status.success(), "init failed: {}", stderr(&output));
 }
 
 fn stdout(output: &Output) -> String {
@@ -150,36 +142,23 @@ fn bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out
 }
 
-fn loro_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|ext| ext == "loro") {
-                out.push(path);
-            }
-        }
-    }
-    walk(&dir.join(".hirn"), &mut out);
-    out
-}
-
 #[test]
 fn init_is_byte_preserving_and_doctor_is_healthy() {
-    let dir = fixture();
+    let dir = note_fixture();
     let before = bytes(dir.path());
     init(dir.path());
     assert_eq!(before, bytes(dir.path()), "init rewrote Markdown");
     assert!(dir.path().join(".hirn").is_dir());
-    assert!(
-        loro_files(dir.path()).is_empty(),
-        "init created Loro state for cold documents"
-    );
+    assert!(dir.path().join(".hirn/crdt.db").is_file());
+    assert!(!dir.path().join(".hirn/docs").exists());
+    let backend = hirn_data::backend::DataBackend::open(dir.path()).unwrap();
+    for doc in ["notes/01-first.md", "notes/02-second.md"] {
+        assert!(
+            backend
+                .has_crdt_state(&hirn_data::types::DocPath::new(doc))
+                .unwrap()
+        );
+    }
 
     let doctor = run(dir.path(), &["doctor", "--json"]);
     assert!(
@@ -196,7 +175,7 @@ fn init_is_byte_preserving_and_doctor_is_healthy() {
 #[test]
 fn read_cat_and_missing_files_work_without_hirn() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "plain/readme.md", "hello\nworld\n");
+    write_file(dir.path(), "plain/readme.md", "hello\nworld\n");
 
     let read = run(
         dir.path(),
@@ -208,7 +187,7 @@ fn read_cat_and_missing_files_work_without_hirn() {
     assert_eq!(value["start"], 2);
     assert_eq!(value["end"], 2);
     assert_eq!(value["lines"][0]["text"], "world");
-    assert!(!dir.path().join(".hirn").exists(), "read created .hirn");
+    assert!(!dir.path().join(".hirn").exists());
 
     let cat = run(dir.path(), &["cat", "plain/readme.md", "--json"]);
     assert!(cat.status.success(), "{}", stderr(&cat));
@@ -217,23 +196,19 @@ fn read_cat_and_missing_files_work_without_hirn() {
     let missing = run(dir.path(), &["read", "plain/nope.md"]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr(&missing).contains("not found"));
+
+    let bad_range = run(dir.path(), &["read", "plain/readme.md", "--lines", "2:1"]);
+    assert_eq!(bad_range.status.code(), Some(1));
 }
 
 #[test]
 fn new_strict_placeholder_sequence_and_path_safety() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
 
     let strict = run(
         dir.path(),
-        &[
-            "new",
-            "--type",
-            "notes",
-            "--var",
-            "status=todo",
-            "--dry-run",
-        ],
+        &["new", "--type", "notes", "--var", "status=todo", "--dry-run"],
     );
     assert_eq!(strict.status.code(), Some(1));
     assert!(stderr(&strict).contains("title"));
@@ -305,8 +280,8 @@ fn new_strict_placeholder_sequence_and_path_safety() {
 
 #[test]
 fn find_selectors_and_summary_match_the_fixture() {
-    let dir = fixture();
-    write(dir.path(), "notes/03-nested.md", NESTED);
+    let dir = note_fixture();
+    write_file(dir.path(), "notes/03-nested.md", NESTED);
     init(dir.path());
 
     let text = run(dir.path(), &["find", "Embedded", "--json"]);
@@ -358,29 +333,22 @@ fn find_selectors_and_summary_match_the_fixture() {
     );
     let names = json(&filenames);
     assert_eq!(names.as_array().unwrap().len(), 3);
-    assert!(
-        names
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|hit| hit["text"].is_null())
-    );
+    assert!(names.as_array().unwrap().iter().all(|hit| hit["text"].is_null()));
 
     let summary = run(dir.path(), &["summary", "--json"]);
     assert!(summary.status.success(), "{}", stderr(&summary));
     let summary = json(&summary);
     assert_eq!(summary["documents"], 3);
     assert_eq!(summary["files"], 3);
-    assert_eq!(summary["types"][0]["name"], "notes");
-    assert_eq!(summary["types"][0]["documents"], 3);
-    assert_eq!(summary["tags"].as_array().unwrap().len(), 2);
+    assert_eq!(summary["types"]["notes"], 3);
+    assert_eq!(summary["tags"].as_object().unwrap().len(), 2);
     assert_eq!(summary["links"], 2);
     assert_eq!(summary["freshness"]["fresh"], true);
 }
 
 #[test]
 fn query_binds_parameters_and_refuses_writes() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
 
     let rows = run(
@@ -428,11 +396,7 @@ fn query_binds_parameters_and_refuses_writes() {
 
     let csv = run(
         dir.path(),
-        &[
-            "query",
-            "SELECT title FROM documents ORDER BY doc_path",
-            "--csv",
-        ],
+        &["query", "SELECT title FROM documents ORDER BY doc_path", "--csv"],
     );
     assert!(csv.status.success(), "{}", stderr(&csv));
     assert!(stdout(&csv).starts_with("title\nFirst Note\nSecond Note"));
@@ -463,19 +427,12 @@ fn query_binds_parameters_and_refuses_writes() {
 
 #[test]
 fn set_single_applies_and_multi_previews() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
 
     let single = run(
         dir.path(),
-        &[
-            "set",
-            "--property",
-            "status=done",
-            "--glob",
-            "notes/01-*",
-            "--json",
-        ],
+        &["set", "--property", "status=done", "--glob", "notes/01-*", "--json"],
     );
     assert!(single.status.success(), "{}", stderr(&single));
     assert!(
@@ -486,14 +443,7 @@ fn set_single_applies_and_multi_previews() {
 
     let selected = run(
         dir.path(),
-        &[
-            "set",
-            "--property",
-            "priority=3",
-            "--where",
-            "priority>=2",
-            "--json",
-        ],
+        &["set", "--property", "priority=3", "--where", "priority>=2", "--json"],
     );
     assert!(selected.status.success(), "{}", stderr(&selected));
     assert!(
@@ -504,47 +454,46 @@ fn set_single_applies_and_multi_previews() {
 
     let multi = run(
         dir.path(),
-        &[
-            "set",
-            "--property",
-            "status=done",
-            "--type",
-            "notes",
-            "--json",
-        ],
+        &["set", "--property", "status=done", "--type", "notes", "--json"],
     );
     assert_eq!(multi.status.code(), Some(1));
     assert!(stderr(&multi).contains("preview only"));
 
     let applied = run(
         dir.path(),
-        &[
-            "set",
-            "--property",
-            "status=done",
-            "--type",
-            "notes",
-            "--apply",
-            "--json",
-        ],
+        &["set", "--property", "status=done", "--type", "notes", "--apply", "--json"],
     );
     assert!(applied.status.success(), "{}", stderr(&applied));
 }
 
 #[test]
 fn mv_rewrites_wikilinks_markdown_and_frontmatter_links() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
+
+    let preview_dry = run(
+        dir.path(),
+        &["mv", "notes/01-first.md", "notes/preview.md", "--dry-run", "--json"],
+    );
+    assert!(preview_dry.status.success(), "{}", stderr(&preview_dry));
+    assert_eq!(json(&preview_dry)["applied"], false);
+    assert!(!dir.path().join("notes/preview.md").exists());
+
+    let missing_dry = run(
+        dir.path(),
+        &["mv", "notes/missing.md", "notes/x.md", "--dry-run"],
+    );
+    assert_eq!(missing_dry.status.code(), Some(1));
+
+    let collision_dry = run(
+        dir.path(),
+        &["mv", "notes/01-first.md", "notes/02-second.md", "--dry-run"],
+    );
+    assert_eq!(collision_dry.status.code(), Some(1));
 
     let moved = run(
         dir.path(),
-        &[
-            "mv",
-            "notes/01-first.md",
-            "notes/renamed.md",
-            "--apply",
-            "--json",
-        ],
+        &["mv", "notes/01-first.md", "notes/renamed.md", "--apply", "--json"],
     );
     assert!(moved.status.success(), "{}", stderr(&moved));
     assert!(!dir.path().join("notes/01-first.md").exists());
@@ -558,19 +507,15 @@ fn mv_rewrites_wikilinks_markdown_and_frontmatter_links() {
         "{second}"
     );
 
-    let collision = run(
-        dir.path(),
-        &["mv", "notes/renamed.md", "notes/02-second.md"],
-    );
+    let collision = run(dir.path(), &["mv", "notes/renamed.md", "notes/02-second.md"]);
     assert_eq!(collision.status.code(), Some(1));
 
-    write(
+    write_file(
         dir.path(),
         "notes/03-third.md",
         "---\ntitle: Third\nstatus: done\n---\n# Third\n\n## Notes\n\n[[notes/renamed]] and [renamed](notes/renamed.md).\n",
     );
-    let rebuilt = run(dir.path(), &["rebuild", "--no-vectors"]);
-    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    assert!(run(dir.path(), &["rebuild", "--no-vectors"]).status.success());
 
     let preview = run(dir.path(), &["mv", "notes/renamed.md", "notes/again.md"]);
     assert_eq!(preview.status.code(), Some(1));
@@ -578,35 +523,22 @@ fn mv_rewrites_wikilinks_markdown_and_frontmatter_links() {
 
     let moved_again = run(
         dir.path(),
-        &[
-            "mv",
-            "notes/renamed.md",
-            "notes/again.md",
-            "--apply",
-            "--json",
-        ],
+        &["mv", "notes/renamed.md", "notes/again.md", "--apply", "--json"],
     );
     assert!(moved_again.status.success(), "{}", stderr(&moved_again));
     let third = std::fs::read_to_string(dir.path().join("notes/03-third.md")).unwrap();
     assert!(third.contains("[[notes/again]]"), "{third}");
     assert!(third.contains("[renamed](notes/again.md)"), "{third}");
 
-    write(
+    write_file(
         dir.path(),
         "tasks/schema.toml",
         "required = [\"title\"]\nfilename = \"{slug}.md\"\n\n[properties.title]\ntype = \"string\"\n",
     );
-    let rebuilt = run(dir.path(), &["rebuild", "--no-vectors"]);
-    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    assert!(run(dir.path(), &["rebuild", "--no-vectors"]).status.success());
     let crossed = run(
         dir.path(),
-        &[
-            "mv",
-            "notes/again.md",
-            "tasks/from-notes.md",
-            "--apply",
-            "--json",
-        ],
+        &["mv", "notes/again.md", "tasks/from-notes.md", "--apply", "--json"],
     );
     assert!(crossed.status.success(), "{}", stderr(&crossed));
     assert_eq!(json(&crossed)["new_type"], "tasks");
@@ -619,19 +551,19 @@ fn mv_rewrites_wikilinks_markdown_and_frontmatter_links() {
 
 #[test]
 fn lint_reports_findings_and_fixes_single_document() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
 
     let findings = run(dir.path(), &["lint", "--json"]);
     assert_eq!(findings.status.code(), Some(1), "{}", stderr(&findings));
-    let findings = json(&findings);
-    let items = findings["findings"].as_array().unwrap();
+    let items = json(&findings)["findings"].as_array().unwrap().clone();
     assert!(items.iter().any(|item| item["rule"] == "HYALO001"
         && item["fixable"] == true
         && item["column"].as_u64().unwrap() > 0));
 
     let dry = run(dir.path(), &["lint", "--fix", "--dry-run", "--json"]);
     assert!(dry.status.success(), "{}", stderr(&dry));
+    assert_eq!(json(&dry)["applied"], false);
     assert!(
         std::fs::read_to_string(dir.path().join("notes/01-first.md"))
             .unwrap()
@@ -646,8 +578,8 @@ fn lint_reports_findings_and_fixes_single_document() {
 
 #[test]
 fn lint_fix_previews_multiple_files_and_applies_on_request() {
-    let dir = fixture();
-    write(
+    let dir = note_fixture();
+    write_file(
         dir.path(),
         "notes/02-second.md",
         &SECOND.replace("Link back", "- [] second checkbox\n\nLink back"),
@@ -661,8 +593,7 @@ fn lint_fix_previews_multiple_files_and_applies_on_request() {
         assert!(
             std::fs::read_to_string(dir.path().join(path))
                 .unwrap()
-                .contains("- []"),
-            "{path} was written before --apply"
+                .contains("- []")
         );
     }
 
@@ -672,17 +603,16 @@ fn lint_fix_previews_multiple_files_and_applies_on_request() {
         assert!(
             std::fs::read_to_string(dir.path().join(path))
                 .unwrap()
-                .contains("- [ ]"),
-            "{path} was not fixed"
+                .contains("- [ ]")
         );
     }
 }
 
 #[test]
 fn rebuild_handles_drift_and_preserves_markdown() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
-    write(
+    write_file(
         dir.path(),
         "notes/02-second.md",
         &SECOND.replace("Link back", "Edited link back"),
@@ -698,22 +628,24 @@ fn rebuild_handles_drift_and_preserves_markdown() {
     assert_eq!(before, bytes(dir.path()), "rebuild rewrote Markdown");
     assert_eq!(json(&rebuilt)["documents"], 2);
 
-    let fresh = run(dir.path(), &["find", "Edited link back", "--json"]);
-    assert!(fresh.status.success(), "{}", stderr(&fresh));
+    assert!(
+        run(dir.path(), &["find", "Edited link back", "--json"])
+            .status
+            .success()
+    );
 }
 
 #[test]
 fn watch_once_runs_startup_and_maintenance() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
 
     let once = run(dir.path(), &["watch", "--once", "--json"]);
     assert!(once.status.success(), "{}", stderr(&once));
-    let report = json(&once);
-    assert_eq!(report["documents"], 2);
-    assert_eq!(report["fresh"], true);
+    assert_eq!(json(&once)["documents"], 2);
+    assert_eq!(json(&once)["fresh"], true);
 
-    write(
+    write_file(
         dir.path(),
         "notes/02-second.md",
         &SECOND.replace("Link back", "Edited while watching"),
@@ -723,19 +655,26 @@ fn watch_once_runs_startup_and_maintenance() {
     let report = json(&drift);
     assert_eq!(report["rebuilt"], true);
     assert_eq!(report["fresh"], true);
+    assert!(dir.path().join(".hirn/crdt.db").is_file());
+    assert!(!dir.path().join(".hirn/docs").exists());
+    let backend = hirn_data::backend::DataBackend::open(dir.path()).unwrap();
     assert!(
-        loro_files(dir.path()).is_empty(),
-        "watch created Loro state for a cold document"
+        backend
+            .has_crdt_state(&hirn_data::types::DocPath::new("notes/02-second.md"))
+            .unwrap()
     );
-    let fresh = run(dir.path(), &["find", "Edited while watching", "--json"]);
-    assert!(fresh.status.success(), "{}", stderr(&fresh));
+    assert!(
+        run(dir.path(), &["find", "Edited while watching", "--json"])
+            .status
+            .success()
+    );
 }
 
 #[test]
 fn watch_exits_two_on_unrecoverable_startup_state() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
-    write(dir.path(), "notes/schema.toml", "required = [\n");
+    write_file(dir.path(), "notes/schema.toml", "required = [\n");
 
     let output = run(dir.path(), &["watch", "--once", "--json"]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
@@ -744,8 +683,8 @@ fn watch_exits_two_on_unrecoverable_startup_state() {
 
 #[test]
 fn lint_fix_rule_filter_keeps_schema_fixes_out() {
-    let dir = fixture();
-    write(
+    let dir = note_fixture();
+    write_file(
         dir.path(),
         "notes/03-third.md",
         "---\ntitle: Third\nstatus: done\n---\n# Third\n\nNo notes section.\n",
@@ -758,33 +697,33 @@ fn lint_fix_rule_filter_keeps_schema_fixes_out() {
     );
     assert!(fixed.status.success(), "{}", stderr(&fixed));
 
-    let first = std::fs::read_to_string(dir.path().join("notes/01-first.md")).unwrap();
-    assert!(first.contains("- [ ]"), "{first}");
-    let third = std::fs::read_to_string(dir.path().join("notes/03-third.md")).unwrap();
-    assert!(!third.contains("## Notes"), "{third}");
+    assert!(
+        std::fs::read_to_string(dir.path().join("notes/01-first.md"))
+            .unwrap()
+            .contains("- [ ]")
+    );
+    assert!(
+        !std::fs::read_to_string(dir.path().join("notes/03-third.md"))
+            .unwrap()
+            .contains("## Notes")
+    );
 }
 
 #[test]
 fn doctor_reports_schema_errors_instead_of_aborting() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "notes/schema.toml", "required = [\n");
+    write_file(dir.path(), "notes/schema.toml", "required = [\n");
 
     let output = run(dir.path(), &["doctor", "--json"]);
     assert_eq!(output.status.code(), Some(1));
     let report = json(&output);
     assert_eq!(report["healthy"], false);
-    assert!(
-        report["issues"][0]
-            .as_str()
-            .unwrap()
-            .contains("schema error"),
-        "{report}"
-    );
+    assert!(report["issues"][0].as_str().unwrap().contains("schema error"));
 }
 
 #[test]
 fn golden_doctor_and_find_filenames_json() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
 
     let doctor = run(dir.path(), &["doctor", "--json"]);
@@ -794,14 +733,7 @@ fn golden_doctor_and_find_filenames_json() {
 
     let find = run(
         dir.path(),
-        &[
-            "find",
-            "--glob",
-            "notes/*",
-            "--filenames-only",
-            "--all",
-            "--json",
-        ],
+        &["find", "--glob", "notes/*", "--filenames-only", "--all", "--json"],
     );
     assert!(find.status.success(), "{}", stderr(&find));
     let expected: Value =
@@ -811,58 +743,33 @@ fn golden_doctor_and_find_filenames_json() {
 
 #[test]
 fn two_cli_processes_merge_distinct_property_sets() {
-    let dir = fixture();
+    let dir = note_fixture();
     init(dir.path());
 
-    let left = Command::new(BIN)
-        .arg("--project")
-        .arg(dir.path())
-        .arg("--log-level")
-        .arg("error")
-        .args([
-            "set",
-            "--glob",
-            "notes/01-*",
-            "--property",
-            "left=one",
-            "--apply",
-            "--json",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let right = Command::new(BIN)
-        .arg("--project")
-        .arg(dir.path())
-        .arg("--log-level")
-        .arg("error")
-        .args([
-            "set",
-            "--glob",
-            "notes/01-*",
-            "--property",
-            "right=two",
-            "--apply",
-            "--json",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let left = cmd(
+        dir.path(),
+        &["set", "--glob", "notes/01-*", "--property", "left=one", "--apply", "--json"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let right = cmd(
+        dir.path(),
+        &["set", "--glob", "notes/01-*", "--property", "right=two", "--apply", "--json"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
     let left = left.wait_with_output().unwrap();
     let right = right.wait_with_output().unwrap();
-    assert!(
-        left.status.success(),
-        "left {:?}: {}",
-        left.status,
-        stderr(&left)
-    );
+    assert!(left.status.success(), "left {:?}: {}", left.status, stderr(&left));
     assert!(
         right.status.success(),
         "right {:?}: stdout={} stderr={}",
         right.status,
-        String::from_utf8_lossy(&right.stdout),
+        stdout(&right),
         stderr(&right)
     );
 
@@ -900,4 +807,71 @@ fn global_help_version_and_json_errors() {
     assert_eq!(error.status.code(), Some(1));
     let value: Value = serde_json::from_str(stderr(&error).trim()).unwrap();
     assert!(value["error"].is_string());
+}
+
+#[test]
+fn debug_log_level_emits_crdt_line_and_info_does_not() {
+    let dir = note_fixture();
+    init(dir.path());
+
+    let debug = Command::new(BIN)
+        .arg("--project")
+        .arg(dir.path())
+        .arg("--log-level")
+        .arg("debug")
+        .args(["set", "--property", "status=done", "--glob", "notes/01-*", "--json"])
+        .output()
+        .unwrap();
+    assert!(debug.status.success(), "{}", stderr(&debug));
+    let debug_err = stderr(&debug);
+    assert!(
+        debug_err.lines().any(|line| line.starts_with("DEBUG ")
+            && line.contains("doc=notes/01-first.md")
+            && line.contains("op=set")
+            && line.contains("blocks=[")
+            && line.contains("vv=")),
+        "expected DEBUG CRDT line, got: {debug_err}"
+    );
+
+    let new_debug = Command::new(BIN)
+        .arg("--project")
+        .arg(dir.path())
+        .arg("--log-level")
+        .arg("debug")
+        .args([
+            "new",
+            "--type",
+            "notes",
+            "--title",
+            "Debug Note",
+            "--placeholders",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(new_debug.status.success(), "{}", stderr(&new_debug));
+    let new_err = stderr(&new_debug);
+    assert!(
+        new_err.lines().any(|line| line.starts_with("DEBUG ")
+            && line.contains("doc=notes/03-debug-note.md")
+            && line.contains("op=new")
+            && line.contains("blocks=[")
+            && line.contains("vv=")),
+        "expected DEBUG CRDT line for new, got: {new_err}"
+    );
+
+    let info = Command::new(BIN)
+        .arg("--project")
+        .arg(dir.path())
+        .arg("--log-level")
+        .arg("info")
+        .args(["set", "--property", "status=todo", "--glob", "notes/01-*", "--json"])
+        .output()
+        .unwrap();
+    assert!(info.status.success(), "{}", stderr(&info));
+    let info_err = stderr(&info);
+    assert!(
+        !info_err.contains("DEBUG "),
+        "unexpected DEBUG output at info level: {info_err}"
+    );
 }

@@ -1,44 +1,32 @@
-//! The SQLite base tables, typed views, FTS5 index, `IndexDb` handle and SQL access.
+//! SQLite base tables, typed views, contentless FTS5 index, and read-only SQL access.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use indexmap::IndexMap;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{Error, Result};
-use crate::projection::DocumentSnapshot;
-use crate::tier1::schema::{TypeFolder, discover};
-use crate::types::{Block, BlockId, DocPath, NodeHandle, PropertyType, PropertyValue, TypeName};
+use crate::tier1::schema::TypeFolder;
+use crate::types::{
+    Block, BlockId, DocPath, DocumentSnapshot, NodeHandle, PropertyType, PropertyValue, TypeName,
+};
 
-/// The single connection every Tier 3 index shares.
-///
-/// `sqlite-vec`, FTS5 and the typed views live in the same database (HIR-76
-/// resolution), so there is exactly one handle: never open a second one.
-/// `IndexDb` is cheap to clone and every clone shares the same connection,
-/// which is what lets the vector tier and the backend write through one
-/// handle.
+/// Shared handle to `<project>/.hirn/index.db` (base tables, FTS5, typed views, `sqlite-vec`).
 #[derive(Clone)]
 pub struct IndexDb {
     pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
-/// One FTS5 hit.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FullTextHit {
-    /// Handle of the matching block.
     pub handle: NodeHandle,
-    /// The block's text, as indexed.
     pub text: String,
     /// BM25 score; more negative is a better match in SQLite's `bm25()`.
     pub score: f64,
 }
 
-/// Install the extension once per process.
-///
-/// `sqlite-vec` registers as an auto-extension so every connection from this
-/// process gets `vec0` without a second handle or an explicit load.
 fn register_vec_extension() {
     static REGISTERED: OnceLock<()> = OnceLock::new();
     REGISTERED.get_or_init(|| unsafe {
@@ -56,22 +44,16 @@ fn register_vec_extension() {
 }
 
 impl IndexDb {
-    /// Open or create `<project>/.hirn/index.db` and install the base tables.
     pub fn open(project_root: impl AsRef<Path>) -> Result<Self> {
         register_vec_extension();
-        let root = project_root.as_ref();
-        let hirn_dir = root.join(".hirn");
-        if !hirn_dir.exists() {
-            std::fs::create_dir_all(&hirn_dir).map_err(|e| Error::io(&hirn_dir, e))?;
-        }
+        let hirn_dir = project_root.as_ref().join(".hirn");
+        std::fs::create_dir_all(&hirn_dir).map_err(|e| Error::io(&hirn_dir, e))?;
         let conn = Connection::open_with_flags(
             hirn_dir.join("index.db"),
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        // Two CLI processes may write the derived index at the same time. WAL
-        // still serialises writers, so wait instead of failing immediately.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         init(&conn)?;
         Ok(Self {
@@ -79,8 +61,8 @@ impl IndexDb {
         })
     }
 
-    /// Open a throwaway in-memory index, for tests.
-    pub fn open_in_memory() -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn open_in_memory() -> Result<Self> {
         register_vec_extension();
         let conn = Connection::open_in_memory()?;
         init(&conn)?;
@@ -89,9 +71,6 @@ impl IndexDb {
         })
     }
 
-    /// Lock the shared connection. Every entry point that touches SQL goes
-    /// through here, so clones serialise on one handle rather than opening a
-    /// second connection to the same file.
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
         self.conn
             .lock()
@@ -106,165 +85,69 @@ impl IndexDb {
         Ok(out)
     }
 
-    /// Load `schema.toml` files for every type folder below `project_root` and
-    /// regenerate the `type_<name>` views.
-    pub fn refresh_schema(&mut self, project_root: impl AsRef<Path>) -> Result<Vec<TypeName>> {
-        let folders = discover(project_root.as_ref())?;
-        let names: Vec<TypeName> = folders.iter().map(|f| f.name.clone()).collect();
-        self.regenerate_views(&folders)?;
-        Ok(names)
+    /// Ensure typed views match `schema_hash`, regenerating them atomically when stale.
+    pub fn ensure_views(&mut self, folders: &[TypeFolder], schema_hash: &str) -> Result<()> {
+        if self.meta("views_schema_hash")?.as_deref() == Some(schema_hash) {
+            return Ok(());
+        }
+        self.write_tx(|tx| regenerate_views_tx(tx, folders, Some(schema_hash)))
     }
 
-    /// Create or replace every `type_<name>` view and its per-property indexes.
-    ///
-    /// SQLite cannot index a view, so each declared property gets a partial index
-    /// on the underlying `properties (key, value)` table. Views and indexes are
-    /// dropped and recreated on `schema.toml` change, so a renamed or removed
-    /// property never leaves a stale view or index behind.
+    /// Recreate every `type_<name>` view and partial property index.
     pub fn regenerate_views(&mut self, folders: &[TypeFolder]) -> Result<()> {
-        self.write_tx(|tx| {
-            for (kind, pattern) in [
-                ("index", "idx\\_type\\_%"),
-                ("view", "type\\_%"),
-            ] {
-                let existing: Vec<String> = {
-                    let mut stmt = tx.prepare(&format!(
-                        "SELECT name FROM sqlite_master WHERE type = '{kind}' AND name LIKE '{pattern}' ESCAPE '\\'"
-                    ))?;
-                    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-                    rows.collect::<std::result::Result<Vec<_>, _>>()?
-                };
-                let keyword = if kind == "index" { "INDEX" } else { "VIEW" };
-                for name in existing {
-                    tx.execute_batch(&format!("DROP {keyword} IF EXISTS \"{name}\""))?;
-                }
-            }
-
-            for folder in folders {
-                let props = folder.property_names();
-                let view = folder.name.view_name();
-
-                // `value` is stored as TEXT; a `number` or `boolean` property gets an
-                // expression column so the view answers typed queries directly.
-                let selected: Vec<String> = std::iter::once("d.doc_path AS doc_path".to_string())
-                    .chain(props.iter().enumerate().map(|(idx, prop)| {
-                        let column = format!("p{idx}.value");
-                        match folder.property_sql_type(prop) {
-                            "REAL" => format!("CAST({column} AS REAL) AS \"{prop}\""),
-                            "INTEGER" => format!("CAST({column} AS INTEGER) AS \"{prop}\""),
-                            _ => format!("{column} AS \"{prop}\""),
-                        }
-                    }))
-                    .collect();
-                let mut sql =
-                    format!("SELECT {}\nFROM documents d", selected.join(",\n       "));
-                for (idx, prop) in props.iter().enumerate() {
-                    sql.push_str(&format!(
-                        "\n  LEFT JOIN properties p{idx} ON p{idx}.doc_path = d.doc_path AND p{idx}.key = '{}'",
-                        esc(prop)
-                    ));
-                }
-                sql.push_str(&format!(
-                    "\nWHERE d.type_name = '{}'",
-                    esc(folder.name.as_str())
-                ));
-
-                tx.execute_batch(&format!("DROP VIEW IF EXISTS \"{view}\""))?;
-                tx.execute_batch(&format!("CREATE VIEW \"{view}\" AS {sql}"))?;
-
-                for prop in &props {
-                    let idx_name = format!("idx_{}_{}", view, column_suffix(prop));
-                    tx.execute_batch(&format!(
-                        "CREATE INDEX \"{idx_name}\" ON properties (key, value) WHERE key = '{}'",
-                        esc(prop)
-                    ))?;
-                }
-            }
-            Ok(())
-        })
+        self.write_tx(|tx| regenerate_views_tx(tx, folders, None))
     }
 
-    /// Upsert a document's `documents` row and its `properties` rows in one
-    /// transaction. Leaves `blocks` and `blocks_fts` untouched, which is what a
-    /// frontmatter-only edit needs.
+    /// Upsert a document's `documents` and `properties` rows (leaving blocks/FTS untouched).
     pub fn upsert_document(
         &mut self,
         doc: &DocPath,
         type_name: Option<&TypeName>,
         frontmatter: &[(String, PropertyValue)],
+        file: Option<&Path>,
     ) -> Result<()> {
-        self.write_tx(|tx| write_frontmatter(tx, doc, type_name, frontmatter))
-    }
-
-    /// Write frontmatter rows and the file freshness fingerprint together.
-    pub(crate) fn update_frontmatter_with_file(
-        &mut self,
-        doc: &DocPath,
-        type_name: Option<&TypeName>,
-        frontmatter: &[(String, PropertyValue)],
-        path: &Path,
-    ) -> Result<()> {
-        let fingerprint = FileFingerprint::of(path)?;
+        let fingerprint = file.map(FileFingerprint::of).transpose()?;
         self.write_tx(|tx| {
             write_frontmatter(tx, doc, type_name, frontmatter)?;
-            write_fingerprint(tx, doc, &fingerprint)
+            if let Some(fp) = &fingerprint {
+                write_fingerprint(tx, doc, fp)?;
+            }
+            Ok(())
         })
     }
 
-    /// Write a document's frontmatter rows and block rows in one transaction.
+    /// Write a document's frontmatter, blocks, FTS rows, and optional file fingerprint.
     pub fn derive_document(
         &mut self,
         doc: &DocPath,
         type_name: Option<&TypeName>,
         snapshot: &DocumentSnapshot,
+        file: Option<&Path>,
     ) -> Result<()> {
-        self.write_tx(|tx| {
-            write_frontmatter(tx, doc, type_name, &snapshot.frontmatter)?;
-            write_blocks(tx, doc, &snapshot.blocks)
-        })
-    }
-
-    /// Write derived rows and the freshness fingerprint together.
-    pub fn derive_document_with_file(
-        &mut self,
-        doc: &DocPath,
-        type_name: Option<&TypeName>,
-        snapshot: &DocumentSnapshot,
-        path: &Path,
-    ) -> Result<()> {
-        let fingerprint = FileFingerprint::of(path)?;
+        let fingerprint = file.map(FileFingerprint::of).transpose()?;
         self.write_tx(|tx| {
             write_frontmatter(tx, doc, type_name, &snapshot.frontmatter)?;
             write_blocks(tx, doc, &snapshot.blocks)?;
-            write_fingerprint(tx, doc, &fingerprint)
+            if let Some(fp) = &fingerprint {
+                write_fingerprint(tx, doc, fp)?;
+            }
+            Ok(())
         })
     }
 
-    /// Replace a document's rows in `blocks` and `blocks_fts`.
-    pub fn replace_blocks(&mut self, doc: &DocPath, blocks: &[Block]) -> Result<()> {
-        self.write_tx(|tx| write_blocks(tx, doc, blocks))
-    }
-
     /// Move a document's embeddings and chunk hashes to a new path.
-    ///
-    /// The block ids travel with the CRDT state during a rename, so the hashes
-    /// still describe the same chunks. Moving the rows avoids losing semantic
-    /// search for the moved document until the next embedding pass.
     pub fn move_vectors(&mut self, from: &DocPath, to: &DocPath) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
         self.write_tx(|tx| {
+            delete_doc_vectors(tx, to)?;
+            // `vec0` virtual tables do not support `UPDATE` or `INSERT ... SELECT` reliably.
             let vectors: Vec<(String, Vec<u8>)> = {
                 let mut stmt =
                     tx.prepare("SELECT block_id, embedding FROM vec_blocks WHERE doc_path = ?1")?;
                 let rows = stmt.query_map(params![from.as_str()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            let hashes: Vec<(String, String)> = {
-                let mut stmt =
-                    tx.prepare("SELECT block_id, hash FROM chunk_hashes WHERE doc_path = ?1")?;
-                let rows = stmt.query_map(params![from.as_str()], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
             };
@@ -274,26 +157,16 @@ impl IndexDb {
                     params![to.as_str(), block_id, embedding],
                 )?;
             }
-            for (block_id, hash) in hashes {
-                tx.execute(
-                    "INSERT INTO chunk_hashes (doc_path, block_id, hash) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (doc_path, block_id) DO UPDATE SET hash = excluded.hash",
-                    params![to.as_str(), block_id, hash],
-                )?;
-            }
             tx.execute(
-                "DELETE FROM vec_blocks WHERE doc_path = ?1",
-                params![from.as_str()],
+                "INSERT INTO chunk_hashes (doc_path, block_id, hash)
+                 SELECT ?2, block_id, hash FROM chunk_hashes WHERE doc_path = ?1
+                 ON CONFLICT (doc_path, block_id) DO UPDATE SET hash = excluded.hash",
+                params![from.as_str(), to.as_str()],
             )?;
-            tx.execute(
-                "DELETE FROM chunk_hashes WHERE doc_path = ?1",
-                params![from.as_str()],
-            )?;
-            Ok(())
+            delete_doc_vectors(tx, from)
         })
     }
 
-    /// Remove a document from every derived table.
     pub fn delete_document(&mut self, doc: &DocPath) -> Result<()> {
         self.write_tx(|tx| {
             tx.execute(
@@ -318,22 +191,6 @@ impl IndexDb {
         })
     }
 
-    /// Remove every derived row, for a full rebuild.
-    pub fn clear(&mut self) -> Result<()> {
-        self.write_tx(|tx| {
-            tx.execute_batch(
-                "DELETE FROM blocks_fts;
-                 DELETE FROM blocks;
-                 DELETE FROM properties;
-                 DELETE FROM documents;
-                 DELETE FROM vec_blocks;
-                 DELETE FROM chunk_hashes;
-                 DELETE FROM document_files;",
-            )?;
-            Ok(())
-        })
-    }
-
     /// Remove text-derived rows while preserving vector rows and hashes.
     pub fn clear_derived(&mut self) -> Result<()> {
         self.write_tx(|tx| {
@@ -348,14 +205,12 @@ impl IndexDb {
         })
     }
 
-    /// Number of stored chunk embeddings.
     pub fn vector_count(&self) -> Result<usize> {
         let conn = self.lock()?;
         let count: i64 = conn.query_row("SELECT count(*) FROM vec_blocks", [], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    /// Number of indexed non-empty blocks.
     pub fn embeddable_block_count(&self) -> Result<usize> {
         let conn = self.lock()?;
         let count: i64 = conn.query_row(
@@ -366,14 +221,12 @@ impl IndexDb {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    /// Checkpoint the SQLite write-ahead log when possible.
     pub fn checkpoint(&self) -> Result<()> {
         let conn = self.lock()?;
         conn.pragma_update(None, "wal_checkpoint", "PASSIVE")?;
         Ok(())
     }
 
-    /// Document paths with at least one embedding.
     pub fn vector_doc_paths(&self) -> Result<Vec<String>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare("SELECT DISTINCT doc_path FROM vec_blocks ORDER BY doc_path")?;
@@ -381,24 +234,6 @@ impl IndexDb {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Record the Markdown file fingerprint behind a document's index rows.
-    pub fn record_file(&mut self, doc: &DocPath, path: &Path) -> Result<()> {
-        let fingerprint = FileFingerprint::of(path)?;
-        let conn = self.lock()?;
-        write_fingerprint(&conn, doc, &fingerprint)
-    }
-
-    /// Remove a document's recorded file fingerprint.
-    pub fn forget_file(&mut self, doc: &DocPath) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM document_files WHERE doc_path = ?1",
-            params![doc.as_str()],
-        )?;
-        Ok(())
-    }
-
-    /// Read every file fingerprint.
     pub fn file_fingerprints(&self) -> Result<HashMap<String, FileFingerprint>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare("SELECT doc_path, mtime_ns, size, hash FROM document_files")?;
@@ -415,15 +250,17 @@ impl IndexDb {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Read an index metadata value.
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT value FROM index_meta WHERE key = ?1")?;
-        let mut rows = stmt.query(params![key])?;
-        Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+        Ok(conn
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
-    /// Write an index metadata value.
     pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -434,13 +271,8 @@ impl IndexDb {
         Ok(())
     }
 
-    /// Run a read-only `SELECT` and return the rows as JSON objects.
-    pub fn query_sql(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
-        self.query_sql_params(sql, &[])
-    }
-
-    /// Run a read-only `SELECT` with JSON bind parameters.
-    pub fn query_sql_params(
+    /// Run a read-only `SELECT` with optional positional JSON bind parameters.
+    pub fn query_sql(
         &self,
         sql: &str,
         values: &[serde_json::Value],
@@ -452,11 +284,7 @@ impl IndexDb {
         collect_rows(stmt, rusqlite::params_from_iter(bound))
     }
 
-    /// Run a read-only `SELECT` with named bind parameters.
-    ///
-    /// Keys are accepted as `name`, `:name`, `@name` or `$name`; numeric keys bind
-    /// to positional `?N` parameters. Unknown names fail instead of silently
-    /// binding the wrong column.
+    /// Run a read-only `SELECT` with named (`name`, `:name`, `@name`, `$name`) or positional (`N`) parameters.
     pub fn query_sql_named(
         &self,
         sql: &str,
@@ -480,7 +308,6 @@ impl IndexDb {
         collect_rows(stmt, rusqlite::params_from_iter(bound))
     }
 
-    /// BM25 full-text search over block text.
     pub fn search_full_text(&self, query: &str, limit: usize) -> Result<Vec<FullTextHit>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -501,18 +328,18 @@ impl IndexDb {
                 score: row.get(3)?,
             })
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Error::from)
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Whether `doc` currently has an indexed row in `documents`.
     pub(crate) fn has_document(&self, doc: &DocPath) -> Result<bool> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT 1 FROM documents WHERE doc_path = ?1 LIMIT 1")?;
-        Ok(stmt.exists(params![doc.as_str()])?)
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM documents WHERE doc_path = ?1)",
+            params![doc.as_str()],
+            |row| row.get(0),
+        )?)
     }
 
-    /// Every indexed document path.
     pub(crate) fn document_paths(&self) -> Result<Vec<String>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare("SELECT doc_path FROM documents")?;
@@ -520,7 +347,6 @@ impl IndexDb {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Every indexed document as `(doc_path, title, type_name)` ordered by path.
     pub(crate) fn list_documents(&self) -> Result<Vec<DocumentRow>> {
         let conn = self.lock()?;
         let mut stmt =
@@ -529,7 +355,6 @@ impl IndexDb {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// All frontmatter properties grouped by document path, decoded for filter matching.
     pub(crate) fn all_document_properties(
         &self,
     ) -> Result<HashMap<String, IndexMap<String, serde_json::Value>>> {
@@ -550,12 +375,7 @@ impl IndexDb {
         Ok(out)
     }
 
-    /// Cached `blake3` chunk hashes for one document.
-    pub(crate) fn chunk_hashes(&self, doc: &DocPath) -> Result<HashMap<String, String>> {
-        read_chunk_hashes(self, doc)
-    }
-
-    /// Drift tuple: `(new_files, changed_files, missing_files, orphaned_documents)`.
+    /// `(new_files, changed_files, missing_files, orphaned_documents)`.
     pub(crate) fn file_drift(&self, root: &Path, live_docs: &[DocPath]) -> Result<FileDrift> {
         let marked = self.file_fingerprints()?;
         let mut new_files = Vec::new();
@@ -618,15 +438,8 @@ fn decode_property_value(kind: Option<PropertyType>, raw: Option<String>) -> ser
 }
 
 fn init(conn: &Connection) -> Result<()> {
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .or_else(|_| Ok::<(), rusqlite::Error>(()))
-        .ok();
-    // Tier 3 is derived and recomputable: a torn commit is fixed by
-    // `rebuild_index`, so full durability buys nothing but fsyncs per write.
-    conn.pragma_update(None, "synchronous", "NORMAL")
-        .or_else(|_| Ok::<(), rusqlite::Error>(()))
-        .ok();
-    migrate_legacy_blocks(conn)?;
+    let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
     conn.execute_batch(
         r"
         CREATE TABLE IF NOT EXISTS documents (
@@ -656,8 +469,6 @@ fn init(conn: &Connection) -> Result<()> {
             UNIQUE (doc_path, block_id)
         );
 
-        -- Contentless FTS: token data only. The original text lives once, in
-        -- `blocks`, and is joined back by rowid.
         CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
             text,
             content = '',
@@ -672,9 +483,6 @@ fn init(conn: &Connection) -> Result<()> {
             PRIMARY KEY (doc_path, block_id)
         ) WITHOUT ROWID;
 
-        -- Fingerprint of the Tier 1 file a document row was derived from.
-        -- Freshness compares this against the filesystem before serving a
-        -- query, so a stale index is never presented as current.
         CREATE TABLE IF NOT EXISTS document_files (
             doc_path TEXT PRIMARY KEY,
             mtime_ns INTEGER NOT NULL,
@@ -697,69 +505,104 @@ fn init(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Drop the pre-rowid `blocks` schema.
-///
-/// Block ids used to be the primary key, so the index stored a second copy of
-/// the text in a normal FTS5 content table and a separate rowid map. The new
-/// schema keys FTS by `blocks.id` and keeps the block id only as a unique
-/// attribute. Vectors and hashes are dropped because their keys were the old
-/// cold-parse ids; the next rebuild re-embeds them.
-fn migrate_legacy_blocks(conn: &Connection) -> Result<()> {
-    let has_blocks: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blocks')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_blocks {
-        return Ok(());
-    }
-    let mut has_id = false;
-    {
-        let mut stmt = conn.prepare("PRAGMA table_info(blocks)")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(1)?;
-            if name == "id" {
-                has_id = true;
-                break;
-            }
-        }
-    }
-    if has_id {
-        return Ok(());
-    }
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS blocks_fts;
-         DROP TABLE IF EXISTS blocks_fts_map;
-         DROP TABLE IF EXISTS blocks;
-         DROP TABLE IF EXISTS chunk_hashes;
-         DROP TABLE IF EXISTS vec_blocks;
-         DELETE FROM document_files;
-         DELETE FROM documents;
-         DELETE FROM properties;
-         DELETE FROM index_meta;",
-    )?;
-    Ok(())
-}
-
 fn esc(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-/// One Markdown file's fingerprint, as recorded when its index rows were
-/// derived.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn regenerate_views_tx(
+    tx: &rusqlite::Transaction<'_>,
+    folders: &[TypeFolder],
+    schema_hash: Option<&str>,
+) -> Result<()> {
+    for (kind, pattern, keyword) in [
+        ("index", "idx\\_type\\_%", "INDEX"),
+        ("view", "type\\_%", "VIEW"),
+    ] {
+        let existing: Vec<String> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT name FROM sqlite_master WHERE type = '{kind}' AND name LIKE '{pattern}' ESCAPE '\\'"
+            ))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for name in existing {
+            tx.execute_batch(&format!("DROP {keyword} IF EXISTS {}", quote_ident(&name)))?;
+        }
+    }
+
+    let mut used_indexes = HashSet::new();
+    for folder in folders {
+        let props = folder.property_names();
+        let view = folder.name.view_name();
+        let quoted_view = quote_ident(&view);
+
+        let selected: Vec<String> = std::iter::once("d.doc_path AS doc_path".to_string())
+            .chain(props.iter().enumerate().map(|(idx, prop)| {
+                let column = format!("p{idx}.value");
+                let alias = quote_ident(prop);
+                match folder.property_sql_type(prop) {
+                    "REAL" => format!("CAST({column} AS REAL) AS {alias}"),
+                    "INTEGER" => format!("CAST({column} AS INTEGER) AS {alias}"),
+                    _ => format!("{column} AS {alias}"),
+                }
+            }))
+            .collect();
+        let mut sql = format!("SELECT {}\nFROM documents d", selected.join(",\n       "));
+        for (idx, prop) in props.iter().enumerate() {
+            sql.push_str(&format!(
+                "\n  LEFT JOIN properties p{idx} ON p{idx}.doc_path = d.doc_path AND p{idx}.key = '{}'",
+                esc(prop)
+            ));
+        }
+        sql.push_str(&format!(
+            "\nWHERE d.type_name = '{}'",
+            esc(folder.name.as_str())
+        ));
+
+        tx.execute_batch(&format!("DROP VIEW IF EXISTS {quoted_view}"))?;
+        tx.execute_batch(&format!("CREATE VIEW {quoted_view} AS {sql}"))?;
+
+        for prop in &props {
+            let base = format!("idx_{}_{}", view, column_suffix(prop));
+            let idx_name = if used_indexes.insert(base.clone()) {
+                base
+            } else {
+                let disambiguated =
+                    format!("{base}_{}", &blake3::hash(prop.as_bytes()).to_hex()[..6]);
+                used_indexes.insert(disambiguated.clone());
+                disambiguated
+            };
+            tx.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS {} ON properties (key, value) WHERE key = '{}'",
+                quote_ident(&idx_name),
+                esc(prop)
+            ))?;
+        }
+    }
+
+    if let Some(hash) = schema_hash {
+        tx.execute(
+            "INSERT INTO index_meta (key, value) VALUES ('views_schema_hash', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![hash],
+        )?;
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFingerprint {
-    /// Modification time in nanoseconds since the Unix epoch.
     pub mtime_ns: i64,
-    /// File size in bytes.
     pub size: i64,
-    /// `blake3` of the file's bytes.
     pub hash: String,
 }
 
 impl FileFingerprint {
-    /// Read a file's metadata and bytes once and hash those exact bytes.
     pub fn of(path: &Path) -> Result<Self> {
         let metadata = std::fs::metadata(path).map_err(|e| Error::io(path, e))?;
         let mtime_ns = metadata
@@ -780,7 +623,7 @@ impl FileFingerprint {
 }
 
 fn write_fingerprint(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     doc: &DocPath,
     fingerprint: &FileFingerprint,
 ) -> Result<()> {
@@ -807,40 +650,35 @@ fn column_suffix(prop: &str) -> String {
         .collect()
 }
 
-/// Encode a vector the way `sqlite-vec` expects: little-endian `f32` bytes.
 fn encode_vector(values: &[f32]) -> Vec<u8> {
-    values
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect()
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// Insert one chunk embedding into `vec_blocks`, replacing any older row.
-pub fn upsert_vector(
-    db: &IndexDb,
-    doc: &DocPath,
-    block_id: &str,
-    embedding: &[f32],
-) -> Result<()> {
-    db.write_tx(|tx| {
+fn delete_doc_vectors(tx: &rusqlite::Transaction<'_>, doc: &DocPath) -> Result<()> {
+    for table in ["vec_blocks", "chunk_hashes"] {
         tx.execute(
-            "DELETE FROM vec_blocks WHERE doc_path = ?1 AND block_id = ?2",
+            &format!("DELETE FROM {table} WHERE doc_path = ?1"),
+            params![doc.as_str()],
+        )?;
+    }
+    Ok(())
+}
+
+fn delete_chunk_rows(tx: &rusqlite::Transaction<'_>, doc: &DocPath, block_id: &str) -> Result<()> {
+    for table in ["vec_blocks", "chunk_hashes"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE doc_path = ?1 AND block_id = ?2"),
             params![doc.as_str(), block_id],
         )?;
-        tx.execute(
-            "INSERT INTO vec_blocks (doc_path, block_id, embedding) VALUES (?1, ?2, ?3)",
-            params![doc.as_str(), block_id, encode_vector(embedding)],
-        )?;
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
-/// Atomically upsert changed chunk embeddings/hashes and remove stale chunks
-/// for a document in a single SQLite transaction.
+/// Atomically upsert changed embeddings/hashes and remove stale chunks for a document.
 pub(crate) fn replace_document_vectors(
     db: &IndexDb,
     doc: &DocPath,
-    upserts: &[(&str, &[f32], &str)],
+    upserts: &[(&str, Vec<f32>, String)],
     deletes: &[&str],
 ) -> Result<()> {
     if upserts.is_empty() && deletes.is_empty() {
@@ -863,39 +701,12 @@ pub(crate) fn replace_document_vectors(
             )?;
         }
         for block_id in deletes {
-            tx.execute(
-                "DELETE FROM vec_blocks WHERE doc_path = ?1 AND block_id = ?2",
-                params![doc.as_str(), block_id],
-            )?;
-            tx.execute(
-                "DELETE FROM chunk_hashes WHERE doc_path = ?1 AND block_id = ?2",
-                params![doc.as_str(), block_id],
-            )?;
+            delete_chunk_rows(tx, doc, block_id)?;
         }
         Ok(())
     })
 }
 
-/// Every `(block_id, embedding)` pair stored for one document.
-pub fn read_vectors(db: &IndexDb, doc: &DocPath) -> Result<Vec<(String, Vec<f32>)>> {
-    let conn = db.lock()?;
-    let mut stmt =
-        conn.prepare("SELECT block_id, embedding FROM vec_blocks WHERE doc_path = ?1")?;
-    let rows = stmt.query_map(params![doc.as_str()], |row| {
-        let block_id: String = row.get(0)?;
-        let blob: Vec<u8> = row.get(1)?;
-        let floats = blob
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect();
-        Ok((block_id, floats))
-    })?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
-}
-
-/// Nearest neighbours to `query` across every document.
 pub fn search_vectors(db: &IndexDb, query: &[f32], k: usize) -> Result<Vec<(String, String, f32)>> {
     let conn = db.lock()?;
     let mut stmt = conn.prepare(
@@ -910,48 +721,10 @@ pub fn search_vectors(db: &IndexDb, query: &[f32], k: usize) -> Result<Vec<(Stri
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Remember a chunk's content hash so unchanged text skips re-embedding.
-pub fn write_chunk_hash(db: &IndexDb, doc: &DocPath, block_id: &str, hash: &str) -> Result<()> {
-    let conn = db.lock()?;
-    conn.execute(
-        "INSERT INTO chunk_hashes (doc_path, block_id, hash) VALUES (?1, ?2, ?3)
-         ON CONFLICT (doc_path, block_id) DO UPDATE SET hash = excluded.hash",
-        params![doc.as_str(), block_id, hash],
-    )?;
-    Ok(())
-}
-
-/// Drop one block's embedding and content hash.
-pub fn delete_chunk(db: &IndexDb, doc: &DocPath, block_id: &str) -> Result<()> {
-    db.write_tx(|tx| {
-        tx.execute(
-            "DELETE FROM vec_blocks WHERE doc_path = ?1 AND block_id = ?2",
-            params![doc.as_str(), block_id],
-        )?;
-        tx.execute(
-            "DELETE FROM chunk_hashes WHERE doc_path = ?1 AND block_id = ?2",
-            params![doc.as_str(), block_id],
-        )?;
-        Ok(())
-    })
-}
-
-/// Drop the embeddings and hashes of one document.
 pub fn delete_vectors(db: &IndexDb, doc: &DocPath) -> Result<()> {
-    db.write_tx(|tx| {
-        tx.execute(
-            "DELETE FROM vec_blocks WHERE doc_path = ?1",
-            params![doc.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM chunk_hashes WHERE doc_path = ?1",
-            params![doc.as_str()],
-        )?;
-        Ok(())
-    })
+    db.write_tx(|tx| delete_doc_vectors(tx, doc))
 }
 
-/// The hash-tagged chunk table used for `blake3` caching.
 pub fn read_chunk_hashes(db: &IndexDb, doc: &DocPath) -> Result<HashMap<String, String>> {
     let conn = db.lock()?;
     let mut stmt = conn.prepare("SELECT block_id, hash FROM chunk_hashes WHERE doc_path = ?1")?;
@@ -992,7 +765,7 @@ fn write_frontmatter(
             "INSERT INTO properties (doc_path, key, value, type) VALUES (?1, ?2, ?3, ?4)",
         )?;
         for (key, value) in frontmatter {
-            let kind = format!("{:?}", value.type_name()).to_lowercase();
+            let kind = value.type_name().as_str();
             let stored = match value {
                 PropertyValue::Null => None,
                 PropertyValue::Bool(v) => Some(i64::from(*v).to_string()),
@@ -1016,8 +789,6 @@ fn write_blocks(tx: &rusqlite::Transaction<'_>, doc: &DocPath, blocks: &[Block])
             )));
         }
     }
-    // `blocks_fts` is contentless and keyed by the `blocks` rowid, so removing
-    // one document is a real indexed delete rather than a table scan.
     tx.execute(
         "DELETE FROM blocks_fts
          WHERE rowid IN (SELECT id FROM blocks WHERE doc_path = ?1)",
@@ -1042,8 +813,7 @@ fn write_blocks(tx: &rusqlite::Transaction<'_>, doc: &DocPath, blocks: &[Block])
                 block.text
             ])?;
             if !block.text.trim().is_empty() {
-                let rowid = tx.last_insert_rowid();
-                fts_stmt.execute(params![rowid, block.text])?;
+                fts_stmt.execute(params![tx.last_insert_rowid(), block.text])?;
             }
         }
     }
@@ -1065,10 +835,7 @@ impl Drop for QueryOnlyGuard<'_> {
     }
 }
 
-fn prepare_readonly<'a>(
-    conn: &'a rusqlite::Connection,
-    sql: &str,
-) -> Result<rusqlite::Statement<'a>> {
+fn prepare_readonly<'a>(conn: &'a Connection, sql: &str) -> Result<rusqlite::Statement<'a>> {
     let cleaned = validate_readonly_sql(sql)?;
     let stmt = conn.prepare(cleaned)?;
     if !stmt.readonly() {
@@ -1079,41 +846,58 @@ fn prepare_readonly<'a>(
     Ok(stmt)
 }
 
-fn validate_readonly_sql(sql: &str) -> Result<&str> {
-    let b = sql.as_bytes();
-    let (mut i, mut kw_end) = (0usize, None::<(usize, usize)>);
+fn skip_ws_and_comments(b: &[u8], mut i: usize) -> Result<usize> {
     while i < b.len() {
         if b[i].is_ascii_whitespace() {
             i += 1;
         } else if b[i..].starts_with(b"--") {
-            i += b[i..].iter().position(|&c| c == b'\n').map_or(b.len() - i, |n| n + 1);
+            i += b[i..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map_or(b.len() - i, |n| n + 1);
         } else if b[i..].starts_with(b"/*") {
-            let end = b[i + 2..].windows(2).position(|w| w == b"*/")
+            let end = b[i + 2..]
+                .windows(2)
+                .position(|w| w == b"*/")
                 .ok_or_else(|| Error::Invalid("unterminated SQL comment".into()))?;
             i += end + 4;
         } else {
-            let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            kw_end = Some((start, i));
             break;
         }
     }
-    let Some((s, e)) = kw_end else {
+    Ok(i)
+}
+
+fn validate_readonly_sql(sql: &str) -> Result<&str> {
+    let b = sql.as_bytes();
+    let start = skip_ws_and_comments(b, 0)?;
+    if start >= b.len() {
         return Err(Error::Invalid("empty SQL query".into()));
-    };
-    let keyword = std::str::from_utf8(&b[s..e]).unwrap_or("").to_ascii_uppercase();
-    if !matches!(keyword.as_str(), "SELECT" | "WITH" | "EXPLAIN" | "VALUES" | "PRAGMA") {
+    }
+    let mut end = start;
+    while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+        end += 1;
+    }
+    let keyword = std::str::from_utf8(&b[start..end])
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if !matches!(
+        keyword.as_str(),
+        "SELECT" | "WITH" | "EXPLAIN" | "VALUES" | "PRAGMA"
+    ) {
         return Err(Error::Invalid(
             "Tier 3 SQL is read-only: only SELECT, WITH, EXPLAIN, VALUES and PRAGMA are allowed"
                 .into(),
         ));
     }
 
-    // Reject multiple statements while allowing semicolons inside quotes/comments.
-    let mut k = 0usize;
+    let mut k = start;
     while k < b.len() {
+        let next = skip_ws_and_comments(b, k)?;
+        if next != k {
+            k = next;
+            continue;
+        }
         if b[k] == b'\'' || b[k] == b'"' {
             let q = b[k];
             k += 1;
@@ -1128,15 +912,8 @@ fn validate_readonly_sql(sql: &str) -> Result<&str> {
                 }
                 k += 1;
             }
-        } else if b[k..].starts_with(b"--") {
-            k += b[k..].iter().position(|&c| c == b'\n').map_or(b.len() - k, |n| n + 1);
-        } else if b[k..].starts_with(b"/*") {
-            let end = b[k + 2..].windows(2).position(|w| w == b"*/")
-                .ok_or_else(|| Error::Invalid("unterminated SQL comment".into()))?;
-            k += end + 4;
         } else if b[k] == b';' {
-            let tail = &sql[k + 1..];
-            if has_non_comment_sql(tail) {
+            if skip_ws_and_comments(b, k + 1).map_or(true, |pos| pos < b.len()) {
                 return Err(Error::Invalid(
                     "Tier 3 SQL is read-only: multiple statements are not permitted".into(),
                 ));
@@ -1147,26 +924,6 @@ fn validate_readonly_sql(sql: &str) -> Result<&str> {
         }
     }
     Ok(sql.trim())
-}
-
-fn has_non_comment_sql(sql: &str) -> bool {
-    let b = sql.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i].is_ascii_whitespace() {
-            i += 1;
-        } else if b[i..].starts_with(b"--") {
-            i += b[i..].iter().position(|&c| c == b'\n').map_or(b.len() - i, |n| n + 1);
-        } else if b[i..].starts_with(b"/*") {
-            match b[i + 2..].windows(2).position(|w| w == b"*/") {
-                Some(end) => i += end + 4,
-                None => return true,
-            }
-        } else {
-            return true;
-        }
-    }
-    false
 }
 
 fn parameter_index(stmt: &rusqlite::Statement<'_>, name: &str) -> Result<Option<usize>> {
@@ -1224,25 +981,148 @@ fn json_to_sql_value(value: &serde_json::Value) -> rusqlite::types::Value {
             .or_else(|| v.as_f64().map(rusqlite::types::Value::Real))
             .unwrap_or(rusqlite::types::Value::Null),
         serde_json::Value::String(v) => rusqlite::types::Value::Text(v.clone()),
-    other => rusqlite::types::Value::Text(other.to_string()),
+        other => rusqlite::types::Value::Text(other.to_string()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::IndexDb;
+    use std::collections::BTreeMap;
+
+    use super::{IndexDb, read_chunk_hashes, replace_document_vectors, search_vectors};
+    use crate::tier1::schema::{RawProperty, RawTypeSchema, TypeFolder};
+    use crate::types::{DocPath, PropertyValue, TypeName};
+
+    fn test_folder(properties: &[&str]) -> TypeFolder {
+        let mut prop_map = BTreeMap::new();
+        for &name in properties {
+            prop_map.insert(
+                name.to_string(),
+                RawProperty {
+                    kind: Some("string".into()),
+                    ..RawProperty::default()
+                },
+            );
+        }
+        TypeFolder {
+            name: TypeName::new("notes"),
+            dir: "notes".into(),
+            schema: RawTypeSchema {
+                properties: prop_map,
+                ..RawTypeSchema::default()
+            },
+        }
+    }
 
     #[test]
     fn readonly_sql_allows_semicolons_in_strings_and_blocks_transactions() {
         let mut db = IndexDb::open_in_memory().unwrap();
-        let rows = db.query_sql("SELECT 'a;b' AS s;").unwrap();
+        let rows = db.query_sql("SELECT 'a;b' AS s;", &[]).unwrap();
         assert_eq!(rows[0]["s"], "a;b");
 
         for blocked in ["BEGIN", "SAVEPOINT sp", "ROLLBACK", "SELECT 1; DROP TABLE documents"] {
-            assert!(db.query_sql(blocked).is_err(), "{blocked} should be blocked");
+            assert!(db.query_sql(blocked, &[]).is_err(), "{blocked} should be blocked");
         }
-        // `QueryOnlyGuard` must restore write capability after a read-only query.
         db.set_meta("after_query", "ok").unwrap();
         assert_eq!(db.meta("after_query").unwrap().as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn regenerate_views_handles_colliding_and_quoted_property_names() {
+        let mut db = IndexDb::open_in_memory().unwrap();
+        let folder = test_folder(&["a-b", "a_b", "quo\"ted"]);
+        db.regenerate_views(&[folder]).unwrap();
+
+        let indexes = db
+            .query_sql(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_type_notes%'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(indexes.len(), 3);
+
+        let doc = DocPath::new("notes/item.md");
+        let props = vec![
+            ("a-b".into(), PropertyValue::String("dash".into())),
+            ("a_b".into(), PropertyValue::String("under".into())),
+            ("quo\"ted".into(), PropertyValue::String("quote".into())),
+        ];
+        db.upsert_document(&doc, Some(&TypeName::new("notes")), &props, None)
+            .unwrap();
+
+        let rows = db
+            .query_sql(
+                "SELECT doc_path, \"a-b\", \"a_b\", \"quo\"\"ted\" FROM type_notes",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["doc_path"], "notes/item.md");
+        assert_eq!(rows[0]["a-b"], "dash");
+        assert_eq!(rows[0]["a_b"], "under");
+        assert_eq!(rows[0]["quo\"ted"], "quote");
+    }
+
+    #[test]
+    fn ensure_views_records_hash_and_skips_when_unchanged() {
+        let mut db = IndexDb::open_in_memory().unwrap();
+        let folders = vec![test_folder(&["title"])];
+
+        db.ensure_views(&folders, "h1").unwrap();
+        assert_eq!(db.meta("views_schema_hash").unwrap().as_deref(), Some("h1"));
+
+        let doc = DocPath::new("notes/hello.md");
+        db.upsert_document(
+            &doc,
+            Some(&TypeName::new("notes")),
+            &[("title".into(), PropertyValue::String("Hello".into()))],
+            None,
+        )
+        .unwrap();
+        let rows = db
+            .query_sql("SELECT doc_path, title FROM type_notes", &[])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "Hello");
+
+        // Passing the same hash must skip regeneration without touching views.
+        db.ensure_views(&[], "h1").unwrap();
+        assert_eq!(db.meta("views_schema_hash").unwrap().as_deref(), Some("h1"));
+        let rows_after = db
+            .query_sql("SELECT doc_path, title FROM type_notes", &[])
+            .unwrap();
+        assert_eq!(rows_after.len(), 1);
+        assert_eq!(rows_after[0]["title"], "Hello");
+    }
+
+    #[test]
+    fn move_vectors_replaces_stale_destination_vectors() {
+        let mut db = IndexDb::open_in_memory().unwrap();
+        let a = DocPath::new("a.md");
+        let b = DocPath::new("b.md");
+
+        let mut emb_a = vec![0.0_f32; 384];
+        emb_a[0] = 1.0;
+        let mut emb_b = vec![0.0_f32; 384];
+        emb_b[1] = 1.0;
+
+        replace_document_vectors(&db, &a, &[("blk_a", emb_a.clone(), "ha".into())], &[]).unwrap();
+        replace_document_vectors(&db, &b, &[("blk_b_stale", emb_b, "hb".into())], &[]).unwrap();
+
+        db.move_vectors(&a, &b).unwrap();
+
+        assert_eq!(db.vector_count().unwrap(), 1);
+        let hits = search_vectors(&db, &emb_a, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "b.md");
+        assert_eq!(hits[0].1, "blk_a");
+        assert!(read_chunk_hashes(&db, &a).unwrap().is_empty());
+        assert_eq!(
+            read_chunk_hashes(&db, &b)
+                .unwrap()
+                .get("blk_a")
+                .map(String::as_str),
+            Some("ha")
+        );
     }
 }

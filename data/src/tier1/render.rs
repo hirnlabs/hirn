@@ -1,28 +1,13 @@
-//! Markdown rendering: Loro-independent projection of a [`DocumentSnapshot`]
-//! back to CommonMark + GFM with YAML frontmatter.
+//! Markdown rendering of a [`DocumentSnapshot`] to CommonMark + GFM with YAML frontmatter.
 
 use hyalo_core::frontmatter::emit_yaml_map;
 use indexmap::IndexMap;
 
 use crate::error::{Error, Result};
-use crate::projection::DocumentSnapshot;
-use crate::types::{Block, BlockKind, DocPath};
+use crate::types::{Block, BlockKind, DocumentSnapshot};
 
-/// Render a snapshot to Markdown source.
-///
-/// Frontmatter is written first when present. Blocks are separated by one blank
-/// line. Block ids appear as `<!-- ^id -->` only for blocks in `linked_blocks`,
-/// so ordinary files stay clean (HIR-78 resolution).
-///
-/// Rendering is idempotent: block text already carries its Markdown syntax
-/// (the block's `text` is the source range, not a stripped payload), so a
-/// rendered document parses back to the same block texts.
-pub fn render_document(
-    doc: &DocPath,
-    snapshot: &DocumentSnapshot,
-    linked_blocks: &[String],
-) -> Result<String> {
-    let _ = doc;
+/// Render `snapshot` to Markdown. Emits `<!-- ^id -->` anchors only for ids in `linked_blocks`.
+pub fn render_document(snapshot: &DocumentSnapshot, linked_blocks: &[&str]) -> Result<String> {
     let mut out = String::new();
 
     if !snapshot.frontmatter.is_empty() {
@@ -44,7 +29,7 @@ pub fn render_document(
         }
         out.push_str(&render_block(block));
         out.push('\n');
-        if linked_blocks.iter().any(|id| id == block.id.as_str()) {
+        if linked_blocks.contains(&block.id.as_str()) {
             out.push_str(&format!("\n{}\n", block.anchor()));
         }
     }
@@ -54,7 +39,6 @@ pub fn render_document(
 fn render_block(block: &Block) -> String {
     match &block.kind {
         BlockKind::Task => {
-            // The block text already contains the `- [x] ` marker.
             let checked = block.task_checked().unwrap_or(false);
             let wanted = if checked { "[x]" } else { "[ ]" };
             let trimmed = block.text.trim_start();
@@ -74,11 +58,7 @@ fn render_block(block: &Block) -> String {
     }
 }
 
-/// Pull indented sequences up under their key.
-///
-/// `hyalo-core` emits `key:\n  - item`; Hyalo-authored files and Obsidian both
-/// use the flush form `key:\n- item`, and preserving the authored style keeps
-/// a round trip from rewriting every list in the project.
+/// Pull indented YAML sequences flush under their key (`key:\n- item`).
 fn compact_sequences(yaml: &str) -> String {
     let lines: Vec<&str> = yaml.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
@@ -91,7 +71,7 @@ fn compact_sequences(yaml: &str) -> String {
         if is_key_line {
             while index < lines.len() {
                 let candidate = lines[index];
-                if candidate.trim_start().starts_with("- ") && candidate.starts_with("  ") {
+                if candidate.starts_with("  ") && candidate.trim_start().starts_with("- ") {
                     out.push(candidate[2..].to_string());
                     index += 1;
                 } else {
@@ -100,7 +80,5 @@ fn compact_sequences(yaml: &str) -> String {
             }
         }
     }
-    let mut joined = out.join("\n");
-    joined.push('\n');
-    joined
+    out.join("\n")
 }

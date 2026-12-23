@@ -1,45 +1,14 @@
-//! Myers block-level diffing between the last projection and an external edit.
-//!
-//! The diff operates on block text, not characters: the projection is
-//! block-granular, so the unit of change is a block. The result feeds the
-//! CRDT ops Tier 2 applies (`insert_block`, `delete_block`, `move_block`,
-//! text edits).
+//! Block-level Myers diffing between projections.
 
-/// One edit turning the old block list into the new one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockOp {
-    /// Insert `text` at `index`.
-    Insert {
-        /// Position in the new block list.
-        index: usize,
-        /// Rendered block text.
-        text: String,
-    },
-    /// Delete the block at `index`.
-    Delete {
-        /// Position in the old block list.
-        index: usize,
-    },
-    /// Replace the text of the block at `index`.
-    Update {
-        /// Position in the new block list.
-        index: usize,
-        /// Replacement block text.
-        text: String,
-    },
-    /// Move the block at `from` to `to`.
-    Move {
-        /// Position in the old block list.
-        from: usize,
-        /// Position in the new block list.
-        to: usize,
-    },
+    Insert { index: usize, text: String },
+    Delete { index: usize },
+    Update { index: usize, text: String },
+    Move { from: usize, to: usize },
 }
 
-/// Myers' O((N+M)D) shortest edit script over two block lists.
-///
-/// Returns `(old_index, new_index)` pairs that are *kept*, i.e. the blocks
-/// that need no edit. Everything else is an insert or a delete.
+/// Myers O((N+M)D) shortest edit script; returns kept `(old_index, new_index)` pairs.
 pub fn myers_kept(old: &[&str], new: &[&str]) -> Vec<(usize, usize)> {
     let n = old.len();
     let m = new.len();
@@ -49,8 +18,6 @@ pub fn myers_kept(old: &[&str], new: &[&str]) -> Vec<(usize, usize)> {
     let max = n + m;
     let offset = max as isize;
     let mut v = vec![0isize; 2 * max + 1];
-    // `trace[d]` is the frontier before round `d`, so the path can be walked
-    // back once the end is reached.
     let mut trace: Vec<Vec<isize>> = Vec::new();
 
     let mut found = None;
@@ -116,11 +83,8 @@ pub fn myers_kept(old: &[&str], new: &[&str]) -> Vec<(usize, usize)> {
     kept
 }
 
-/// Compute the block-level edit script.
-///
-/// A block whose text reappears at another position is reported as a move; an
-/// unmatched old block paired with an unmatched new block at the same point in
-/// the script is an update rather than a delete plus an insert.
+/// Compute block-level edit ops, pairing matching delete/insert text as `Move`
+/// and remaining delete/insert slots as `Update`.
 pub fn diff_blocks(old: &[String], new: &[String]) -> Vec<BlockOp> {
     let old_text: Vec<&str> = old.iter().map(String::as_str).collect();
     let new_text: Vec<&str> = new.iter().map(String::as_str).collect();
@@ -139,7 +103,6 @@ pub fn diff_blocks(old: &[String], new: &[String]) -> Vec<BlockOp> {
 
     let mut ops = Vec::new();
     let mut pending_inserts = Vec::new();
-    // Pair a deletion with an insert of the same text: that is a move.
     for new_index in insertions {
         let candidate = deletions
             .iter()
@@ -156,8 +119,6 @@ pub fn diff_blocks(old: &[String], new: &[String]) -> Vec<BlockOp> {
         }
     }
 
-    // What remains is a replacement, a pure delete, or a pure insert. Pair
-    // leftovers in order so an in-place text change is one Update.
     let paired = deletions.len().min(pending_inserts.len());
     for new_index in pending_inserts.iter().take(paired) {
         ops.push(BlockOp::Update {

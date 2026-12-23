@@ -1,57 +1,38 @@
 //! Document linting through `hyalo-mdlint`.
 //!
-//! Tier 1 owns the Markdown dialect, so it also owns the checks that keep the
-//! dialect honest. Four passes, matching what `hyalo lint` runs:
-//!
-//! 1. **Schema**: frontmatter against the project's `schema.toml` definitions
-//!    (`hyalo_mdlint::schema::lint_file`).
-//! 2. **Body**: the mdbook-lint ruleset plus the HYALO native body rules
-//!    (`HYALO001` bare `[]` checkboxes, `HYALO002` completed status with
-//!    unticked tasks) via `HyaloLintEngine::lint_body`.
-//! 3. **Frontmatter HYALO rules**: `HYALO003` date format, `HYALO004` datetime
-//!    format, `HYALO007` title is a scalar, via their dedicated engine passes.
-//!
-//! Findings are reported, never enforced: writing a document that violates its
-//! schema is allowed, and the violations come back with the write.
+//! Three passes matching `hyalo lint`:
+//! 1. Schema: frontmatter against `schema.toml` (`hyalo_mdlint::schema::lint_file_with_fix`).
+//! 2. Body: mdbook-lint plus `HYALO001`/`HYALO002` (`HyaloLintEngine::lint_body`).
+//! 3. Frontmatter HYALO rules: `HYALO003`, `HYALO004`, `HYALO007`.
 
 use std::path::Path;
 
 use hyalo_core::schema::{PropertyConstraint, SchemaConfig};
 use hyalo_mdlint::config::LintConfig;
 use hyalo_mdlint::engine::HyaloLintEngine;
-use hyalo_mdlint::schema::Severity;
+use hyalo_mdlint::schema::{FixAction, FixMode, Severity};
 use hyalo_mdlint::{DiagSeverity, Diagnostic};
 use indexmap::IndexMap;
 
 use crate::error::{Error, Result};
+use crate::tier1::parse_frame_and_props;
 use crate::types::DocPath;
 
-/// A lint finding on one document.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LintFinding {
-    /// Rule id, e.g. `HYALO001`, `MD013`, or a `schema/*` kind.
     pub rule: String,
-    /// Whether the finding is an error or a warning.
     pub severity: LintSeverity,
-    /// 1-based line in the file; `1` for findings about the document as a whole.
     pub line: usize,
-    /// 1-based column in the file; `1` when the rule has no column.
     pub column: usize,
-    /// Whether a safe autofix is available for this finding.
     pub fixable: bool,
-    /// Short description of the available fix, when known.
     pub fix: Option<String>,
-    /// Human-readable message.
     pub message: String,
 }
 
-/// Severity, normalised across the schema and body rule engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LintSeverity {
-    /// The document breaks a rule.
     Error,
-    /// The document is allowed, but suspicious.
     Warn,
 }
 
@@ -64,13 +45,6 @@ impl std::fmt::Display for LintSeverity {
     }
 }
 
-pub(crate) struct SchemaFixAction {
-    pub(crate) kind: String,
-    pub(crate) property: String,
-    pub(crate) old: Option<String>,
-    pub(crate) new: String,
-}
-
 pub(crate) fn create_engine() -> Result<HyaloLintEngine> {
     HyaloLintEngine::create().map_err(|e| Error::Parse(format!("lint engine unavailable: {e}")))
 }
@@ -80,26 +54,17 @@ pub(crate) fn schema_fix_actions(
     doc: &DocPath,
     schema: &SchemaConfig,
     root: &Path,
-) -> Result<Vec<SchemaFixAction>> {
+) -> Result<Vec<FixAction>> {
     let (_, fix_result) = hyalo_mdlint::schema::lint_file_with_fix(
         path,
         doc.as_str(),
         schema,
-        hyalo_mdlint::schema::FixMode::DryRun,
+        FixMode::DryRun,
         false,
         Some(root),
     )
     .map_err(|e| Error::Parse(format!("schema fix failed: {e}")))?;
-    Ok(fix_result
-        .actions
-        .into_iter()
-        .map(|action| SchemaFixAction {
-            kind: action.kind,
-            property: action.property,
-            old: action.old,
-            new: action.new,
-        })
-        .collect())
+    Ok(fix_result.actions)
 }
 
 pub(crate) fn schema_violations(
@@ -116,19 +81,13 @@ pub(crate) fn schema_violations(
         .collect())
 }
 
-/// Lint a Markdown file on disk.
-///
-/// `root` is the project root: the schema pass needs the real file, because it
-/// re-reads the frontmatter with its own parser. A missing file yields no
-/// findings rather than an error.
+/// Lint a Markdown file on disk; returns empty findings when the file is missing.
 pub fn lint_file(
     root: &Path,
     doc: &DocPath,
     schema: Option<&SchemaConfig>,
 ) -> Result<Vec<LintFinding>> {
-    let engine = HyaloLintEngine::create()
-        .map_err(|e| Error::Parse(format!("lint engine unavailable: {e}")))?;
-    lint_file_with_engine(&engine, root, doc, schema)
+    lint_file_with_engine(&create_engine()?, root, doc, schema)
 }
 
 pub(crate) fn lint_file_with_engine(
@@ -145,16 +104,14 @@ pub(crate) fn lint_file_with_engine(
     lint_source_with_engine(engine, doc, &path, &source, schema)
 }
 
-/// Lint one Markdown source.
+#[cfg(test)]
 pub fn lint_source(
     doc: &DocPath,
     path: &Path,
     source: &str,
     schema: Option<&SchemaConfig>,
 ) -> Result<Vec<LintFinding>> {
-    let engine = HyaloLintEngine::create()
-        .map_err(|e| Error::Parse(format!("lint engine unavailable: {e}")))?;
-    lint_source_with_engine(&engine, doc, path, source, schema)
+    lint_source_with_engine(&create_engine()?, doc, path, source, schema)
 }
 
 pub(crate) fn lint_source_with_engine(
@@ -171,7 +128,7 @@ pub(crate) fn lint_source_with_engine(
             path,
             doc.as_str(),
             schema,
-            hyalo_mdlint::schema::FixMode::DryRun,
+            FixMode::DryRun,
             false,
             None,
         )
@@ -213,12 +170,11 @@ pub(crate) fn lint_source_with_engine(
 
     let config = LintConfig::default();
     let filter: Vec<String> = Vec::new();
-    let (body, properties) = parse_frame_and_props(source)?;
+    let (body, properties) = parse_frame_and_props(source, false)?;
 
     let diagnostics = lint_body_with_engine(engine, doc, &body, &properties, schema)?;
     push_diagnostics(&mut findings, diagnostics);
 
-    // HYALO003 / HYALO007 inspect the frontmatter map directly.
     push_diagnostics(
         &mut findings,
         engine.lint_frontmatter_hyalo003(doc.as_str(), &properties, &config, &filter, false),
@@ -228,7 +184,6 @@ pub(crate) fn lint_source_with_engine(
         engine.lint_frontmatter_hyalo007(doc.as_str(), &properties, &config, &filter, false),
     );
 
-    // HYALO004 only validates schema-declared datetime properties.
     let datetime_pairs = datetime_pairs(schema, &properties);
     push_diagnostics(
         &mut findings,
@@ -238,38 +193,14 @@ pub(crate) fn lint_source_with_engine(
     Ok(findings)
 }
 
-/// Body diagnostics including their optional byte-range fixes.
-pub fn body_diagnostics(
-    doc: &DocPath,
-    source: &str,
-    schema: Option<&SchemaConfig>,
-) -> Result<Vec<Diagnostic>> {
-    let engine = HyaloLintEngine::create()
-        .map_err(|e| Error::Parse(format!("lint engine unavailable: {e}")))?;
-    body_diagnostics_with_engine(&engine, doc, source, schema)
-}
-
 pub(crate) fn body_diagnostics_with_engine(
     engine: &HyaloLintEngine,
     doc: &DocPath,
     source: &str,
     schema: Option<&SchemaConfig>,
 ) -> Result<Vec<Diagnostic>> {
-    let (body, properties) = parse_frame_and_props(source)?;
+    let (body, properties) = parse_frame_and_props(source, false)?;
     lint_body_with_engine(engine, doc, &body, &properties, schema)
-}
-
-fn parse_frame_and_props(source: &str) -> Result<(String, IndexMap<String, serde_json::Value>)> {
-    let frame = hyalo_core::frontmatter::DocumentFrame::parse(source)
-        .map_err(|e| Error::Parse(e.to_string()))?;
-    let body = frame.body(source.as_bytes()).unwrap_or_default();
-    let body = String::from_utf8_lossy(body).into_owned();
-    let properties = frame
-        .yaml(source.as_bytes())
-        .and_then(|yaml| std::str::from_utf8(yaml).ok())
-        .and_then(|yaml| hyalo_core::frontmatter::parse_yaml_map(yaml).ok())
-        .unwrap_or_default();
-    Ok((body, properties))
 }
 
 fn lint_body_with_engine(
@@ -299,20 +230,8 @@ fn lint_body_with_engine(
         .map_err(|e| Error::Parse(format!("body lint failed: {e}")))
 }
 
-/// Apply the non-overlapping body fixes from `diagnostics` to `source`.
-///
-/// Fixes are body-relative in `hyalo-mdlint`; the frontmatter offset from the
-/// document frame turns them into document-relative byte ranges. Higher-severity
-/// fixes (`Error` before `Warn`) win on overlap, and skipped overlapping fixes
-/// are reported in `conflicts`.
-pub fn apply_body_fixes(
-    source: &str,
-    diagnostics: &[Diagnostic],
-) -> Result<(String, usize, Vec<String>)> {
-    let (out, applied_rules, conflicts) = apply_body_fixes_detailed(source, diagnostics)?;
-    Ok((out, applied_rules.len(), conflicts))
-}
-
+/// Apply non-overlapping body fixes (Error wins over Warn on overlap).
+/// Returns `(fixed_source, applied_rule_ids, conflicts)`.
 pub(crate) fn apply_body_fixes_detailed(
     source: &str,
     diagnostics: &[Diagnostic],
@@ -399,8 +318,6 @@ fn push_diagnostics(findings: &mut Vec<LintFinding>, diagnostics: Vec<Diagnostic
     }));
 }
 
-/// The `(name, value, is_tz)` triples HYALO004 expects: only schema-declared
-/// datetime properties with a string value.
 fn datetime_pairs<'a>(
     schema: Option<&SchemaConfig>,
     properties: &'a IndexMap<String, serde_json::Value>,
@@ -435,7 +352,7 @@ fn datetime_pairs<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::apply_body_fixes;
+    use super::apply_body_fixes_detailed;
     use hyalo_mdlint::{DiagFix, DiagSeverity, Diagnostic};
 
     #[test]
@@ -471,9 +388,9 @@ mod tests {
                 }),
             },
         ];
-        let (fixed, count, conflicts) = apply_body_fixes(source, &diagnostics).unwrap();
+        let (fixed, applied, conflicts) = apply_body_fixes_detailed(source, &diagnostics).unwrap();
         assert_eq!(fixed, "hello hirn\n");
-        assert_eq!(count, 1);
+        assert_eq!(applied.len(), 1);
         assert_eq!(conflicts.len(), 1);
         assert!(conflicts[0].contains("WARN01"));
     }
@@ -525,9 +442,9 @@ mod tests {
                 }),
             },
         ];
-        let (fixed, count, conflicts) = apply_body_fixes(source, &diagnostics).unwrap();
+        let (fixed, applied, conflicts) = apply_body_fixes_detailed(source, &diagnostics).unwrap();
         assert_eq!(fixed, "ahéllo\n");
-        assert_eq!(count, 1);
+        assert_eq!(applied.len(), 1);
         assert_eq!(conflicts.len(), 2);
     }
 }

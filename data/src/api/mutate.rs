@@ -7,55 +7,38 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::DataBackend;
 use crate::error::{Error, Result};
-use crate::projection::{DocumentSnapshot, MarkdownProjection};
+use crate::tier1::render::render_document;
 use crate::tier1::schema::{
     RawProperty, TypeFolder, expand_default, parse_required_section, render_filename,
 };
-use crate::types::{Block, BlockId, BlockKind, DocPath, PropertyType, PropertyValue};
+use crate::types::{Block, BlockId, BlockKind, DocPath, DocumentSnapshot, PropertyType, PropertyValue};
 
-/// A request to create a document from a type schema.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewDocumentRequest {
-    /// Type folder name.
     pub type_name: String,
-    /// Explicit project-relative path.
     pub path: Option<String>,
-    /// Frontmatter values supplied on the command line.
     pub vars: BTreeMap<String, String>,
-    /// Optional title.
     pub title: Option<String>,
-    /// Fill missing required values and sections with placeholders.
     pub placeholders: bool,
-    /// Render but do not write.
     pub dry_run: bool,
 }
 
-/// Result of creating or previewing a document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewDocumentResult {
-    /// Project-relative path that was or would be written.
     pub path: String,
-    /// Rendered Markdown.
     pub content: String,
-    /// True when the file was written.
     pub created: bool,
 }
 
-/// One frontmatter change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetOutcome {
-    /// Document changed.
     pub doc_path: String,
-    /// Property key.
     pub property: String,
-    /// Previous display value.
     pub old: Option<String>,
-    /// New display value.
     pub new: String,
 }
 
 impl DataBackend {
-    /// Apply frontmatter property updates to a set of documents.
     pub fn set_properties(
         &mut self,
         docs: &[DocPath],
@@ -65,6 +48,7 @@ impl DataBackend {
     ) -> Result<Vec<SetOutcome>> {
         let mut outcomes = Vec::new();
         for doc in docs {
+            let was_open = self.open.contains_key(doc);
             let snapshot = if write {
                 self.load(doc)?;
                 self.snapshot_of(doc)?
@@ -93,12 +77,14 @@ impl DataBackend {
                     document.set_property(key, value)?;
                 }
                 self.flush_frontmatter(doc)?;
+                if !was_open {
+                    self.release(doc);
+                }
             }
         }
         Ok(outcomes)
     }
 
-    /// Create a document from a type schema.
     pub fn new_document(&mut self, request: &NewDocumentRequest) -> Result<NewDocumentResult> {
         let folder = self.resolve_folder_for_type(&request.type_name)?;
         let mut values: BTreeMap<String, PropertyValue> = BTreeMap::new();
@@ -117,15 +103,17 @@ impl DataBackend {
                 );
             }
         }
-        let mut missing = Vec::new();
-        for required in &folder.schema.required {
-            if values
-                .get(required)
-                .is_none_or(|value| matches!(value, PropertyValue::Null))
-            {
-                missing.push(required.clone());
-            }
-        }
+        let missing: Vec<String> = folder
+            .schema
+            .required
+            .iter()
+            .filter(|req| {
+                values
+                    .get(*req)
+                    .is_none_or(|v| matches!(v, PropertyValue::Null))
+            })
+            .cloned()
+            .collect();
         if !missing.is_empty() && !request.placeholders {
             return Err(Error::Invalid(format!(
                 "missing required propert{} for type `{}`: {}",
@@ -134,18 +122,18 @@ impl DataBackend {
                 missing.join(", ")
             )));
         }
-        for required in missing {
-            let placeholder = folder.schema.properties.get(&required).map_or(
-                PropertyValue::String("TBD".into()),
-                placeholder_for_property,
-            );
-            values.insert(required, placeholder);
-        }
         if request.placeholders {
-            for (key, property) in &folder.schema.properties {
-                values
-                    .entry(key.clone())
-                    .or_insert_with(|| placeholder_for_property(property));
+            for key in missing
+                .into_iter()
+                .chain(folder.schema.properties.keys().cloned())
+            {
+                values.entry(key.clone()).or_insert_with(|| {
+                    folder
+                        .schema
+                        .properties
+                        .get(&key)
+                        .map_or(PropertyValue::String("TBD".into()), placeholder_for_property)
+                });
             }
         }
 
@@ -207,7 +195,7 @@ impl DataBackend {
             frontmatter: values.into_iter().collect(),
             blocks,
         };
-        let content = self.projection.render(&path, &snapshot, &[])?;
+        let content = render_document(&snapshot, &[])?;
         if request.dry_run {
             return Ok(NewDocumentResult {
                 path: path.to_string(),

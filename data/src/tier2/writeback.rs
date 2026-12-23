@@ -1,38 +1,60 @@
-//! Write-back: CRDT edits reach disk through an atomic replace (preserving the
-//! body verbatim on frontmatter-only edits), and foreign edits are diffed into
-//! CRDT operations.
+//! Write-back: CRDT edits reach disk atomically (preserving the body verbatim
+//! on frontmatter-only edits), and external edits merge into Loro ops.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::Path;
 
-use crate::error::Result;
-use crate::projection::{DocumentSnapshot, MarkdownProjection};
 use crate::diff::{BlockOp, diff_blocks, myers_kept};
-use crate::types::{Block, BlockId, DocPath};
+use crate::error::{Error, Result};
+use crate::tier1::{parse_document, render::render_document};
+use crate::types::{Block, BlockId, DocumentSnapshot};
 
-use super::doc::LoroDocument;
+use super::doc::{LoroDocument, loro_value};
+
+/// Write bytes to `path` via a uniquely named temporary file, fsync, and rename.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "hirn".to_string());
+    let tmp = parent.join(format!(".{name}.{}.tmp", nanoid::nanoid!(8)));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| Error::io(&tmp, e))?;
+        file.write_all(bytes).map_err(|e| Error::io(&tmp, e))?;
+        file.sync_all().map_err(|e| Error::io(&tmp, e))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        Error::io(path, e)
+    })?;
+    Ok(())
+}
 
 /// Write a document, keeping the body byte-identical on frontmatter-only edits.
-///
-/// Returns the full text now on disk.
-pub fn write_document<P: MarkdownProjection>(
+pub fn write_document(
     path: &Path,
-    projection: &P,
-    doc: &DocPath,
     previous_source: Option<&str>,
-    snapshot: &crate::projection::DocumentSnapshot,
-    linked_blocks: &[String],
+    snapshot: &DocumentSnapshot,
+    linked_blocks: &[&str],
 ) -> Result<String> {
-    let rendered = projection.render(doc, snapshot, linked_blocks)?;
+    let rendered = render_document(snapshot, linked_blocks)?;
     let contents = previous_source
         .and_then(|source| {
-            let previous = projection.parse(doc, source).ok()?;
-            let blocks_unchanged = previous.blocks.len() == snapshot.blocks.len()
+            let previous = parse_document(source).ok()?;
+            let blocks_unchanged = linked_blocks.is_empty()
+                && previous.blocks.len() == snapshot.blocks.len()
                 && previous
                     .blocks
                     .iter()
                     .zip(&snapshot.blocks)
-                    .all(|(old, new)| old.text == new.text);
+                    .all(|(old, new)| blocks_equal(old, new));
             if !blocks_unchanged {
                 return None;
             }
@@ -43,15 +65,12 @@ pub fn write_document<P: MarkdownProjection>(
             }
         })
         .unwrap_or(rendered);
-    super::store::write_atomic(path, contents.as_bytes())?;
+    write_atomic(path, contents.as_bytes())?;
     Ok(contents)
 }
 
-/// Replace the frontmatter block of `source` with the one in `rendered`.
-///
-/// `rendered` is the projection of a document whose body equals `source`'s, so
-/// the first blank line after its closing `---` ends its frontmatter. A source
-/// with no frontmatter is left alone: adding one changes more than the range.
+/// Replace the leading frontmatter block of `source` (through its closing `---` line)
+/// with the one from `rendered`. Falls back to `rendered` if either lacks frontmatter.
 fn splice_frontmatter(source: &str, rendered: &str) -> String {
     let Some(rendered_end) = frontmatter_end(rendered) else {
         return rendered.to_string();
@@ -59,19 +78,31 @@ fn splice_frontmatter(source: &str, rendered: &str) -> String {
     let Some(source_end) = frontmatter_end(source) else {
         return rendered.to_string();
     };
-    let mut out = String::with_capacity(source.len() + rendered_end);
-    out.push_str(&rendered[..rendered_end]);
-    out.push_str(&source[source_end..]);
-    out
+    let frontmatter = &rendered[..rendered_end];
+    let body = &source[source_end..];
+    if source.starts_with("---\r\n") {
+        let frontmatter = frontmatter.replace("\r\n", "\n").replace('\n', "\r\n");
+        let mut out = String::with_capacity(frontmatter.len() + body.len());
+        out.push_str(&frontmatter);
+        out.push_str(body);
+        out
+    } else {
+        let mut out = String::with_capacity(frontmatter.len() + body.len());
+        out.push_str(frontmatter);
+        out.push_str(body);
+        out
+    }
 }
 
-/// The byte offset just past a leading frontmatter block, delimiters included.
 fn frontmatter_end(source: &str) -> Option<usize> {
     let rest = source.strip_prefix("---")?;
-    if !rest.starts_with('\n') {
+    let mut offset = if rest.starts_with('\n') {
+        4
+    } else if rest.starts_with("\r\n") {
+        5
+    } else {
         return None;
-    }
-    let mut offset = 4;
+    };
     for line in source[offset..].split_inclusive('\n') {
         offset += line.len();
         if line.trim_end_matches(['\r', '\n']) == "---" {
@@ -81,39 +112,40 @@ fn frontmatter_end(source: &str) -> Option<usize> {
     None
 }
 
-/// Ingest an externally edited Markdown file into an open document.
-///
-/// Parses the file with the projection, diffs it against the document's last
-/// projection (`base_source`, when available) and current Loro state, and applies
-/// fine-grained CRDT operations so concurrent edits converge instead of
-/// overwriting each other (HIR-78 resolution).
-pub fn apply_external_edit<P: MarkdownProjection>(
+/// Ingest an externally edited Markdown file into `document`, optionally using
+/// `base_source` for a three-way merge against unflushed Loro edits.
+pub fn apply_external_edit(
     document: &LoroDocument,
-    projection: &P,
-    doc: &DocPath,
+    base_source: Option<&str>,
     source: &str,
-) -> Result<Vec<BlockOp>> {
-    apply_external_edit_with_base(document, projection, doc, None, source)
+) -> Result<()> {
+    apply_external_edit_impl(document, base_source, source, false).map(|_| ())
 }
 
-/// Ingest an externally edited Markdown file using `base_source` for three-way
-/// merge when the document already has an in-memory projection.
-pub fn apply_external_edit_with_base<P: MarkdownProjection>(
+/// Same as [`apply_external_edit`], also returning the block-level diff ops.
+#[cfg(test)]
+pub(crate) fn apply_external_edit_ops(
     document: &LoroDocument,
-    projection: &P,
-    doc: &DocPath,
     base_source: Option<&str>,
     source: &str,
 ) -> Result<Vec<BlockOp>> {
-    let parsed = projection.parse(doc, source)?;
-    let base = base_source.and_then(|src| projection.parse(doc, src).ok());
+    Ok(apply_external_edit_impl(document, base_source, source, true)?.unwrap_or_default())
+}
+
+fn apply_external_edit_impl(
+    document: &LoroDocument,
+    base_source: Option<&str>,
+    source: &str,
+    with_ops: bool,
+) -> Result<Option<Vec<BlockOp>>> {
+    let parsed = parse_document(source)?;
+    let base = base_source.and_then(|src| parse_document(src).ok());
     let current = document.snapshot()?;
-
-    // What the block-level diff says changed, for the caller and for tests.
-    let old: Vec<String> = current.blocks.iter().map(|b| b.text.clone()).collect();
-    let new: Vec<String> = parsed.blocks.iter().map(|b| b.text.clone()).collect();
-    let ops = diff_blocks(&old, &new);
-
+    let ops = with_ops.then(|| {
+        let old: Vec<String> = current.blocks.iter().map(|b| b.text.clone()).collect();
+        let new: Vec<String> = parsed.blocks.iter().map(|b| b.text.clone()).collect();
+        diff_blocks(&old, &new)
+    });
     apply_snapshot(document, &current, base.as_ref(), &parsed)?;
     Ok(ops)
 }
@@ -122,15 +154,12 @@ fn blocks_equal(left: &Block, right: &Block) -> bool {
     left.kind == right.kind && left.text == right.text && left.meta == right.meta
 }
 
-/// Match `new` blocks to `old` blocks using:
-/// 1. Explicit anchor IDs,
-/// 2. Myers LCS + exact-text moves,
-/// 3. Gap-bounded positional pairing for in-place edits.
+/// Match `new` blocks to `old` blocks by explicit anchor id, Myers LCS + exact-text
+/// moves, and gap-bounded positional pairing.
 fn match_blocks(old: &[Block], new: &[Block]) -> Vec<Option<usize>> {
     let mut used_old = vec![false; old.len()];
     let mut result: Vec<Option<usize>> = vec![None; new.len()];
 
-    // Pass 1: exact block IDs (explicit `<!-- ^id -->` anchors or stable IDs).
     for (j, new_block) in new.iter().enumerate() {
         if let Some(i) = old
             .iter()
@@ -142,19 +171,16 @@ fn match_blocks(old: &[Block], new: &[Block]) -> Vec<Option<usize>> {
         }
     }
 
-    // Pass 2a: Myers LCS on remaining unclaimed blocks.
     let unclaimed_old: Vec<usize> = (0..old.len()).filter(|&i| !used_old[i]).collect();
     let unclaimed_new: Vec<usize> = (0..new.len()).filter(|&j| result[j].is_none()).collect();
     let old_texts: Vec<&str> = unclaimed_old.iter().map(|&i| old[i].text.as_str()).collect();
     let new_texts: Vec<&str> = unclaimed_new.iter().map(|&j| new[j].text.as_str()).collect();
     for (oi, nj) in myers_kept(&old_texts, &new_texts) {
-        let i = unclaimed_old[oi];
-        let j = unclaimed_new[nj];
+        let (i, j) = (unclaimed_old[oi], unclaimed_new[nj]);
         used_old[i] = true;
         result[j] = Some(i);
     }
 
-    // Pass 2b: exact-text moves among remaining unclaimed blocks.
     for (j, new_block) in new.iter().enumerate() {
         if result[j].is_none()
             && let Some(i) = (0..old.len()).find(|&i| !used_old[i] && old[i].text == new_block.text)
@@ -164,8 +190,6 @@ fn match_blocks(old: &[Block], new: &[Block]) -> Vec<Option<usize>> {
         }
     }
 
-    // Pass 3: pair remaining unclaimed blocks inside monotonic anchor gaps so
-    // an in-place edit keeps its ID without stealing IDs across insertions.
     let mut anchors: Vec<(usize, usize)> = Vec::new();
     let mut last_old = 0usize;
     for (j, matched) in result.iter().enumerate() {
@@ -209,8 +233,6 @@ fn insert_block_id(
     id
 }
 
-/// Fold `parsed` into `document` as fine-grained CRDT operations, keeping ids
-/// and performing a 3-way merge when `base` is available.
 fn apply_snapshot(
     document: &LoroDocument,
     current: &DocumentSnapshot,
@@ -224,16 +246,11 @@ fn apply_snapshot(
     let is_explicit: Vec<bool> = parsed
         .blocks
         .iter()
-        .map(|block| {
-            let occ = *occurrences
-                .entry((block.kind.as_str(), block.text.as_str()))
-                .and_modify(|n| *n += 1)
-                .or_insert(0);
-            block.id != BlockId::deterministic(block.kind.as_str(), &block.text, occ)
-        })
+        .map(|block| block.id != crate::tier1::next_deterministic_id(&mut occurrences, block))
         .collect();
 
-    if let Some(base) = base {
+    let cur_for_parsed = match_blocks(&current.blocks, &parsed.blocks);
+    let base_ctx = base.map(|base| {
         let base_for_parsed = match_blocks(&base.blocks, &parsed.blocks);
         let base_for_cur = match_blocks(&base.blocks, &current.blocks);
         let cur_by_base: HashMap<usize, usize> = base_for_cur
@@ -241,75 +258,56 @@ fn apply_snapshot(
             .enumerate()
             .filter_map(|(ci, bi)| bi.map(|bi| (bi, ci)))
             .collect();
-        let fallback_cur = match_blocks(&current.blocks, &parsed.blocks);
-
-        // Reserve IDs of blocks added locally in Loro so an external anchor
-        // cannot accidentally collide with them.
         for (ci, cur_block) in current.blocks.iter().enumerate() {
             if base_for_cur[ci].is_none() {
                 used_ids.insert(cur_block.id.clone());
             }
         }
+        (base, base_for_parsed, base_for_cur, cur_by_base)
+    });
 
-        for (j, parsed_block) in parsed.blocks.iter().enumerate() {
-            let externally_unchanged = base_for_parsed[j]
-                .is_some_and(|bi| blocks_equal(parsed_block, &base.blocks[bi]));
-            if let Some(bi) = base_for_parsed[j] {
-                if let Some(&ci) = cur_by_base.get(&bi).filter(|&&ci| !used_cur[ci]) {
-                    used_cur[ci] = true;
-                    let cur_block = &current.blocks[ci];
-                    used_ids.insert(cur_block.id.clone());
-                    let chosen = if externally_unchanged {
-                        cur_block.clone()
-                    } else {
-                        parsed_block.clone()
-                    };
-                    desired.push((cur_block.id.clone(), chosen, !externally_unchanged));
-                    continue;
-                }
-                // Existed in `base`, untouched on disk, and removed locally in
-                // Loro: keep it deleted rather than resurrecting it.
-                if externally_unchanged {
-                    continue;
-                }
-            }
-            if let Some(ci) = fallback_cur[j].filter(|&ci| !used_cur[ci]) {
+    for (j, parsed_block) in parsed.blocks.iter().enumerate() {
+        if let Some((base, base_for_parsed, _, cur_by_base)) = &base_ctx
+            && let Some(bi) = base_for_parsed[j]
+        {
+            let externally_unchanged = blocks_equal(parsed_block, &base.blocks[bi]);
+            if let Some(&ci) = cur_by_base.get(&bi).filter(|&&ci| !used_cur[ci]) {
                 used_cur[ci] = true;
                 let cur_block = &current.blocks[ci];
                 used_ids.insert(cur_block.id.clone());
-                let changed = !blocks_equal(cur_block, parsed_block);
-                desired.push((cur_block.id.clone(), parsed_block.clone(), changed));
-            } else {
-                let id = insert_block_id(parsed_block, is_explicit[j], &mut used_ids);
-                desired.push((id, parsed_block.clone(), true));
+                let chosen = if externally_unchanged {
+                    cur_block.clone()
+                } else {
+                    parsed_block.clone()
+                };
+                desired.push((cur_block.id.clone(), chosen, !externally_unchanged));
+                continue;
+            }
+            // Deleted locally in Loro and untouched on disk: keep it deleted.
+            if externally_unchanged {
+                continue;
             }
         }
-        // Preserve any block added locally in Loro after `base` that the
-        // external file did not know about yet.
+        if let Some(ci) = cur_for_parsed[j].filter(|&ci| !used_cur[ci]) {
+            used_cur[ci] = true;
+            let cur_block = &current.blocks[ci];
+            used_ids.insert(cur_block.id.clone());
+            let changed = !blocks_equal(cur_block, parsed_block);
+            desired.push((cur_block.id.clone(), parsed_block.clone(), changed));
+        } else {
+            let id = insert_block_id(parsed_block, is_explicit[j], &mut used_ids);
+            desired.push((id, parsed_block.clone(), true));
+        }
+    }
+    if let Some((_, _, base_for_cur, _)) = &base_ctx {
         for (ci, cur_block) in current.blocks.iter().enumerate() {
             if !used_cur[ci] && base_for_cur[ci].is_none() {
                 used_cur[ci] = true;
                 desired.push((cur_block.id.clone(), cur_block.clone(), false));
             }
         }
-    } else {
-        let cur_for_parsed = match_blocks(&current.blocks, &parsed.blocks);
-        for (j, parsed_block) in parsed.blocks.iter().enumerate() {
-            if let Some(ci) = cur_for_parsed[j] {
-                used_cur[ci] = true;
-                let cur_block = &current.blocks[ci];
-                used_ids.insert(cur_block.id.clone());
-                let changed = !blocks_equal(cur_block, parsed_block);
-                desired.push((cur_block.id.clone(), parsed_block.clone(), changed));
-            } else {
-                let id = insert_block_id(parsed_block, is_explicit[j], &mut used_ids);
-                desired.push((id, parsed_block.clone(), true));
-            }
-        }
     }
 
-    // Apply deletions, moves, in-place updates, and insertions directly on the
-    // LoroMovableList so untouched blocks keep their CRDT identity across merges.
     let blocks_container = document.blocks();
     let mut live_ids: Vec<BlockId> = current.blocks.iter().map(|b| b.id.clone()).collect();
     let target_set: HashSet<&BlockId> = desired.iter().map(|(id, _, _)| id).collect();
@@ -331,28 +329,21 @@ fn apply_snapshot(
                 document.update_block_at(target_pos, &block)?;
             }
         } else {
-            document.insert_block_with_id_at(
-                target_pos,
-                id.clone(),
-                block.kind,
-                &block.text,
-                block.meta,
-            )?;
+            document.insert_block_raw(target_pos, id.clone(), block.kind, &block.text, block.meta)?;
             live_ids.insert(target_pos, id);
         }
     }
 
-    // Frontmatter: apply the file's changes, preserving local unflushed edits
-    // on keys the external editor left untouched since `base`.
+    let frontmatter = document.frontmatter();
     for (key, value) in &parsed.frontmatter {
         let externally_changed = base.is_none_or(|b| b.property(key) != Some(value));
         if externally_changed && current.property(key) != Some(value) {
-            document.set_property(key, value)?;
+            frontmatter.insert(key, loro_value(value))?;
         }
     }
     for (key, _) in &current.frontmatter {
         if parsed.property(key).is_none() && base.is_none_or(|b| b.property(key).is_some()) {
-            document.delete_property(key)?;
+            frontmatter.delete(key)?;
         }
     }
     document.commit();
@@ -361,27 +352,22 @@ fn apply_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_external_edit, apply_external_edit_with_base};
-    use crate::projection::MarkdownProjection;
-    use crate::tier1::HyaloProjection;
+    use super::{apply_external_edit, write_document};
+    use crate::tier1::parse_document;
     use crate::tier2::LoroDocument;
-    use crate::types::{BlockKind, DocPath, PropertyValue};
+    use crate::types::{BlockKind, PropertyValue};
 
     #[test]
     fn concurrent_crdt_and_external_edits_to_different_blocks_converge() {
-        let projection = HyaloProjection::new();
-        let doc = DocPath::new("note.md");
         let base = "First paragraph.\n\nSecond paragraph.\n";
-        let snapshot = projection.parse(&doc, base).unwrap();
+        let snapshot = parse_document(base).unwrap();
         let peer_a = LoroDocument::from_snapshot(&snapshot).unwrap();
         let peer_b = LoroDocument::import(&peer_a.export_snapshot().unwrap()).unwrap();
 
-        // Peer A edits block 0 via Loro; Peer B receives an external edit to block 1.
         peer_a.set_block_text_at(0, "First edited by A.").unwrap();
         apply_external_edit(
             &peer_b,
-            &projection,
-            &doc,
+            None,
             "First paragraph.\n\nSecond edited externally.\n",
         )
         .unwrap();
@@ -414,10 +400,8 @@ mod tests {
 
     #[test]
     fn prepending_block_preserves_shifted_block_ids() {
-        let projection = HyaloProjection::new();
-        let doc = DocPath::new("note.md");
         let base = "Alpha.\n\nBeta.\n";
-        let document = LoroDocument::from_snapshot(&projection.parse(&doc, base).unwrap()).unwrap();
+        let document = LoroDocument::from_snapshot(&parse_document(base).unwrap()).unwrap();
         let old_ids: Vec<_> = document
             .snapshot()
             .unwrap()
@@ -426,8 +410,7 @@ mod tests {
             .map(|b| b.id)
             .collect();
 
-        apply_external_edit(&document, &projection, &doc, "Prepended.\n\nAlpha.\n\nBeta.\n")
-            .unwrap();
+        apply_external_edit(&document, None, "Prepended.\n\nAlpha.\n\nBeta.\n").unwrap();
 
         let new_blocks = document.snapshot().unwrap().blocks;
         assert_eq!(new_blocks.len(), 3);
@@ -438,13 +421,9 @@ mod tests {
 
     #[test]
     fn three_way_merge_preserves_unflushed_loro_edits() {
-        let projection = HyaloProjection::new();
-        let doc = DocPath::new("note.md");
         let base_src = "---\nstatus: draft\n---\n\nBlock one.\n\nBlock two.\n";
-        let document =
-            LoroDocument::from_snapshot(&projection.parse(&doc, base_src).unwrap()).unwrap();
+        let document = LoroDocument::from_snapshot(&parse_document(base_src).unwrap()).unwrap();
 
-        // Unflushed CRDT edits on block 0, frontmatter, and an appended block.
         document.set_block_text_at(0, "Block one (UI).").unwrap();
         document
             .set_property("status", &PropertyValue::String("wip".into()))
@@ -454,8 +433,7 @@ mod tests {
             .unwrap();
 
         let external = "---\nstatus: draft\n---\n\nBlock one.\n\nBlock two (external).\n";
-        apply_external_edit_with_base(&document, &projection, &doc, Some(base_src), external)
-            .unwrap();
+        apply_external_edit(&document, Some(base_src), external).unwrap();
 
         let merged = document.snapshot().unwrap();
         assert_eq!(
@@ -471,24 +449,41 @@ mod tests {
 
     #[test]
     fn three_way_merge_keeps_local_deletions_and_explicit_anchors() {
-        let projection = HyaloProjection::new();
-        let doc = DocPath::new("note.md");
         let base_src = "Keep one.\n\nDelete me.\n";
-        let document =
-            LoroDocument::from_snapshot(&projection.parse(&doc, base_src).unwrap()).unwrap();
+        let document = LoroDocument::from_snapshot(&parse_document(base_src).unwrap()).unwrap();
 
-        // Delete block 1 locally in Loro.
         let delete_id = document.snapshot().unwrap().blocks[1].id.clone();
         document.delete_block(&delete_id).unwrap();
 
-        // External edit leaves "Delete me." untouched and appends an anchored block.
         let external = "Keep one.\n\nDelete me.\n\nInserted anchored.\n<!-- ^keepme -->\n";
-        apply_external_edit_with_base(&document, &projection, &doc, Some(base_src), external)
-            .unwrap();
+        apply_external_edit(&document, Some(base_src), external).unwrap();
 
         let merged = document.snapshot().unwrap();
         let texts: Vec<&str> = merged.blocks.iter().map(|b| b.text.as_str()).collect();
         assert_eq!(texts, vec!["Keep one.", "Inserted anchored."]);
         assert_eq!(merged.blocks[1].id.as_str(), "keepme");
+    }
+
+    #[test]
+    fn write_document_renders_linked_anchors_and_meta_changes() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let source = "First paragraph.\n";
+        let snapshot = parse_document(source).unwrap();
+        let id = snapshot.blocks[0].id.clone();
+        let linked_path = dir.path().join("linked.md");
+        let written_linked =
+            write_document(&linked_path, Some(source), &snapshot, &[id.as_str()]).unwrap();
+        assert!(written_linked.contains(&format!("<!-- ^{id} -->")));
+
+        let task_source = "- [ ] ship it\n";
+        let mut task_snapshot = parse_document(task_source).unwrap();
+        task_snapshot.blocks[0]
+            .meta
+            .insert("checked".into(), serde_json::Value::Bool(true));
+        let task_path = dir.path().join("task.md");
+        let written_task =
+            write_document(&task_path, Some(task_source), &task_snapshot, &[]).unwrap();
+        assert_eq!(written_task, "- [x] ship it\n");
     }
 }

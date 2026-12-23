@@ -1,9 +1,6 @@
-//! `hirn-data` — the agent- and human-facing command line over the data crate.
-//!
-//! Parsing and formatting live here. Every command calls a public `hirn-data`
-//! API so the desktop app, an agent and the SDK share the same behaviour.
+//! `hirn-data` — thin CLI over the `hirn_data` library APIs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -27,18 +24,12 @@ use serde_json::{Value, json};
 #[derive(Debug, Parser)]
 #[command(name = "hirn-data", version, about = "Query and edit a Hirn project")]
 struct Cli {
-    /// Project root. Defaults to the nearest ancestor containing `.hirn/`.
     #[arg(long, global = true)]
     project: Option<PathBuf>,
-    /// Machine-readable output.
     #[arg(long, global = true)]
     json: bool,
-    /// Log level for stderr diagnostics.
     #[arg(long, global = true, value_enum, default_value_t = LogLevel::Info)]
     log_level: LogLevel,
-    /// Log format. Only `text` is supported in v1.
-    #[arg(long, global = true, default_value = "text")]
-    log_format: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -53,52 +44,34 @@ enum LogLevel {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Initialise a project and import its Markdown without rewriting it.
     Init(InitArgs),
-    /// Read a line range from a Markdown file.
     Read(ReadArgs),
-    /// Print a whole Markdown file.
     Cat(CatArgs),
-    /// Create a document from a type schema.
     New(NewArgs),
-    /// Search full text, properties, tags, types and paths.
     Find(FindArgs),
-    /// Run a read-only SQL or openCypher query.
     Query(QueryArgs),
-    /// Update frontmatter on selected documents.
     Set(SetArgs),
-    /// Move one document and rewrite inbound links.
     Mv(MvArgs),
-    /// Lint the project or selected paths.
     Lint(LintArgs),
-    /// Show an operational summary.
     Summary,
-    /// Rebuild derived indices from Markdown.
     Rebuild(RebuildArgs),
-    /// Diagnose index drift and orphaned state.
     Doctor,
-    /// Keep the project converged while running.
     Watch(WatchArgs),
 }
 
 #[derive(Debug, Args)]
 struct InitArgs {
-    /// Directory to initialise. Defaults to the project root.
     #[arg(long)]
     dir: Option<PathBuf>,
-    /// Create a type folder with an empty schema.
     #[arg(long = "type")]
     type_name: Option<String>,
 }
 
 #[derive(Debug, Args)]
 struct ReadArgs {
-    /// Document path.
     doc: String,
-    /// Inclusive 1-based line range, e.g. `10:25` or `10:`.
     #[arg(long)]
     lines: Option<String>,
-    /// Number of lines when `--lines` is not given.
     #[arg(long, default_value_t = 50)]
     limit: usize,
 }
@@ -126,21 +99,15 @@ struct NewArgs {
 
 #[derive(Debug, Args)]
 struct SelectorArgs {
-    /// Boolean full-text query.
     query: Option<String>,
-    /// Tag that must be present. Repeatable.
     #[arg(long)]
     tag: Vec<String>,
-    /// Type folder name.
     #[arg(long = "type")]
     type_name: Option<String>,
-    /// Glob against the project-relative path.
     #[arg(long)]
     glob: Option<String>,
-    /// Maximum hits (default 20).
     #[arg(long)]
     limit: Option<usize>,
-    /// Return every hit.
     #[arg(long)]
     all: bool,
 }
@@ -164,17 +131,14 @@ impl SelectorArgs {
 struct FindArgs {
     #[command(flatten)]
     selector: SelectorArgs,
-    /// Hyalo property filter, e.g. `status=todo`, `priority>=3`, `!archived`.
     #[arg(long = "property")]
     properties: Vec<String>,
-    /// Return document paths only.
     #[arg(long)]
     filenames_only: bool,
 }
 
 #[derive(Debug, Args)]
 struct QueryArgs {
-    /// SQL or openCypher.
     request: String,
     #[arg(long, conflicts_with = "graph")]
     sql: bool,
@@ -190,24 +154,18 @@ struct QueryArgs {
 
 #[derive(Debug, Args)]
 struct SetArgs {
-    /// Property update, `key=value`. Repeatable.
     #[arg(long = "property", required = true)]
     properties: Vec<String>,
     #[command(flatten)]
     selector: SelectorArgs,
-    /// Hyalo property selector, e.g. `status=todo` or `priority>=3`.
-    #[arg(long = "where", alias = "property-selector")]
+    #[arg(long = "where")]
     selectors: Vec<String>,
-    /// Store the value as text instead of coercing it through the schema.
     #[arg(long)]
     string: bool,
-    /// Apply a multi-file preview without a TTY prompt.
     #[arg(long)]
     apply: bool,
-    /// Preview without writing.
     #[arg(long)]
     dry_run: bool,
-    /// Keep updating other documents after one fails.
     #[arg(long)]
     continue_on_error: bool,
 }
@@ -245,29 +203,19 @@ struct RebuildArgs {
 
 #[derive(Debug, Args)]
 struct WatchArgs {
-    /// Scan, run one maintenance pass and exit.
     #[arg(long)]
     once: bool,
-    /// Rebuild even when no drift is detected.
     #[arg(long, conflicts_with = "no_rebuild")]
     rebuild: bool,
-    /// Never rebuild on startup.
     #[arg(long)]
     no_rebuild: bool,
-    /// Watcher debounce in milliseconds.
     #[arg(long, default_value_t = 300)]
     debounce: u64,
-    /// Flush cadence in milliseconds.
-    #[arg(long, default_value_t = hirn_data::tier2::FLUSH_INTERVAL_MS)]
+    #[arg(long, default_value_t = hirn_data::FLUSH_INTERVAL_MS)]
     flush_interval: u64,
-    /// Idle maintenance interval in seconds.
     #[arg(long, default_value_t = 60)]
     maintenance_interval: u64,
-    /// Open changed documents through Loro and report CRDT changes.
-    ///
-    /// Debug-only: this keeps edited documents open and mints `.loro` state
-    /// for them. The desktop/mobile live session uses the same backend path,
-    /// but with an explicit subscription set instead of every edited file.
+    /// Keep edited documents open in memory instead of releasing after flush.
     #[arg(long)]
     live: bool,
 }
@@ -302,7 +250,8 @@ impl From<DataError> for CliError {
             | DataError::Sqlite(_)
             | DataError::Graph(_)
             | DataError::GraphLocked(_)
-            | DataError::Embedding(_) => 2,
+            | DataError::Embedding(_)
+            | DataError::Internal(_) => 2,
             DataError::Parse(_)
             | DataError::Schema(_)
             | DataError::NotFound(_)
@@ -323,9 +272,12 @@ struct Logger {
 }
 
 impl Logger {
-    fn debug(&self, message: impl AsRef<str>) {
-        if matches!(self.level, LogLevel::Debug) {
-            eprintln!("DEBUG {}", message.as_ref());
+    fn is_debug(&self) -> bool {
+        matches!(self.level, LogLevel::Debug)
+    }
+    fn debug(&self, message: impl std::fmt::Display) {
+        if self.is_debug() {
+            eprintln!("DEBUG {message}");
         }
     }
     fn info(&self, message: impl AsRef<str>) {
@@ -338,6 +290,16 @@ impl Logger {
             eprintln!("WARN  {}", message.as_ref());
         }
     }
+}
+
+fn log_crdt_debug(logger: Logger, backend: &DataBackend, doc: &DocPath, op: &str) {
+    if !logger.is_debug() {
+        return;
+    }
+    let Some((block_ids, vv)) = backend.debug_crdt_info(doc) else {
+        return;
+    };
+    logger.debug(format!("doc={doc} op={op} blocks=[{}] vv={vv}", block_ids.join(",")));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -357,9 +319,11 @@ impl Output {
         }
     }
 
-    fn json_error(&self, message: &str) {
+    fn error(self, message: &str) {
         if self.json {
             eprintln!("{}", json!({ "error": message }));
+        } else {
+            eprintln!("error: {message}");
         }
     }
 }
@@ -370,24 +334,11 @@ fn main() -> ExitCode {
     let logger = Logger {
         level: cli.log_level,
     };
-    if cli.log_format != "text" {
-        let message = "only --log-format text is supported in v1";
-        if output.json {
-            output.json_error(message);
-        } else {
-            eprintln!("error: {message}");
-        }
-        return ExitCode::from(1);
-    }
     match run(&cli, output, logger) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if !error.message.is_empty() {
-                if output.json {
-                    output.json_error(&error.message);
-                } else {
-                    eprintln!("error: {}", error.message);
-                }
+                output.error(&error.message);
             }
             ExitCode::from(error.code)
         }
@@ -396,7 +347,7 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli, output: Output, logger: Logger) -> Result<(), CliError> {
     match &cli.command {
-        Command::Init(args) => init(args, cli, output, logger),
+        Command::Init(args) => init(args, cli, output),
         Command::Read(args) => read(args, cli, output),
         Command::Cat(args) => cat(args, cli, output),
         Command::New(args) => new(args, cli, output, logger),
@@ -420,35 +371,24 @@ fn root_for(cli: &Cli) -> Result<PathBuf, CliError> {
 }
 
 fn find_project_root() -> Result<PathBuf, String> {
-    let mut current = std::env::current_dir().map_err(|e| e.to_string())?;
+    let start = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut current = start.clone();
     loop {
         if current.join(".hirn").is_dir() {
             return Ok(current);
         }
         if !current.pop() {
-            break;
+            return Ok(start);
         }
     }
-    std::env::current_dir().map_err(|e| e.to_string())
 }
 
-fn init(args: &InitArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), CliError> {
+fn init(args: &InitArgs, cli: &Cli, output: Output) -> Result<(), CliError> {
     let root = match &args.dir {
         Some(path) => path.clone(),
         None => root_for(cli)?,
     };
     let report = hirn_data::api::init_project(&root, args.type_name.as_deref())?;
-    if report.created_type {
-        logger.info(format!(
-            "created type folder `{}`",
-            args.type_name.as_deref().unwrap_or_default()
-        ));
-    }
-    logger.info(format!(
-        "imported {} document(s) into {}",
-        report.import.documents,
-        root.display()
-    ));
     output.print(&report, |report| {
         println!(
             "initialised {} — {} document(s) imported",
@@ -466,7 +406,7 @@ fn read(args: &ReadArgs, cli: &Cli, output: Output) -> Result<(), CliError> {
     let root = root_for(cli)?;
     let doc = DocPath::new(&args.doc);
     let (start, limit) = match args.lines.as_deref() {
-        Some(spec) => parse_line_range(spec)?,
+        Some(spec) => parse_line_range(spec, args.limit)?,
         None => (1, args.limit),
     };
     let result = read_file_range_at(&root, &doc, start, limit)?;
@@ -483,14 +423,14 @@ fn read(args: &ReadArgs, cli: &Cli, output: Output) -> Result<(), CliError> {
                 result.end,
                 result.total,
                 result.end.saturating_add(1),
-                (result.end + 50).min(result.total)
+                result.end.saturating_add(args.limit).min(result.total)
             );
         }
     });
     Ok(())
 }
 
-fn parse_line_range(spec: &str) -> Result<(usize, usize), CliError> {
+fn parse_line_range(spec: &str, default_limit: usize) -> Result<(usize, usize), CliError> {
     let (start, end) = spec
         .split_once(':')
         .ok_or_else(|| CliError::user("--lines expects START:END"))?;
@@ -501,12 +441,15 @@ fn parse_line_range(spec: &str) -> Result<(usize, usize), CliError> {
         return Err(CliError::user("--lines is 1-based"));
     }
     let limit = if end.trim().is_empty() {
-        50
+        default_limit
     } else {
         let end: usize = end
             .parse()
             .map_err(|_| CliError::user("--lines end is not a number"))?;
-        end.saturating_sub(start).saturating_add(1)
+        if end < start {
+            return Err(CliError::user("--lines end must be >= start"));
+        }
+        end - start + 1
     };
     Ok((start, limit))
 }
@@ -518,44 +461,21 @@ fn cat(args: &CatArgs, cli: &Cli, output: Output) -> Result<(), CliError> {
     Ok(())
 }
 
-fn log_change(backend: &DataBackend, logger: Logger, op: &str, doc: &DocPath) {
-    if let Some(document) = backend.document(doc) {
-        let blocks = document
-            .snapshot()
-            .map(|s| s.blocks.iter().map(|b| b.id.to_string()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        logger.debug(format!(
-            "loro change: doc={doc} op={op} deltas={} blocks={blocks:?} vv={:?}",
-            document.loaded_delta_count(),
-            document.version_vector(),
-        ));
-    }
-}
-
 fn new(args: &NewArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), CliError> {
     let root = root_for(cli)?;
     let mut backend = DataBackend::open(&root)?;
     let request = NewDocumentRequest {
         type_name: args.type_name.clone(),
         path: args.file.clone(),
-        vars: parse_vars(&args.vars)?,
+        vars: parse_pairs(&args.vars)?.into_iter().collect(),
         title: args.title.clone(),
         placeholders: args.placeholders,
         dry_run: args.dry_run,
     };
     let result = backend.new_document(&request)?;
     if result.created {
-        log_change(&backend, logger, "new", &DocPath::new(&result.path));
+        log_crdt_debug(logger, &backend, &DocPath::new(result.path.as_str()), "new");
     }
-    logger.info(format!(
-        "{} {}",
-        if result.created {
-            "created"
-        } else {
-            "previewed"
-        },
-        result.path
-    ));
     output.print(&result, |result| {
         if result.created {
             println!("created {}", result.path);
@@ -608,9 +528,7 @@ fn query(args: &QueryArgs, cli: &Cli, output: Output) -> Result<(), CliError> {
     let rows = if graph {
         backend.query_graph(&args.request)?
     } else {
-        backend
-            .query_sql_named(&args.request, &params)
-            .map_err(|error| CliError::user(error.to_string()))?
+        backend.query_sql_named(&args.request, &params)?
     };
     if rows.len() > 1000 && !args.all {
         eprintln!(
@@ -631,10 +549,10 @@ fn confirm_multi_file(
     apply: bool,
     prompt: &str,
     err_msg: &str,
-    print_preview: impl FnOnce(),
+    print_preview: impl FnOnce() -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     if multi && !apply {
-        print_preview();
+        print_preview()?;
         if !confirm_apply(prompt) {
             return Err(CliError::user(err_msg));
         }
@@ -664,9 +582,9 @@ fn set(args: &SetArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), 
             "apply this multi-file update?",
             "preview only: re-run with --apply to update multiple documents",
             || {
-                if let Ok(outcomes) = backend.set_properties(&docs, &updates, args.string, false) {
-                    output.print(&outcomes, |outcomes| print_set_outcomes(outcomes));
-                }
+                let outcomes = backend.set_properties(&docs, &updates, args.string, false)?;
+                output.print(&outcomes, |outcomes| print_set_outcomes(outcomes));
+                Ok(())
             },
         )?;
     }
@@ -684,19 +602,11 @@ fn set(args: &SetArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), 
         backend.set_properties(&docs, &updates, args.string, write)?
     };
     if write {
-        let mut logged = BTreeSet::new();
-        for outcome in &outcomes {
-            if logged.insert(outcome.doc_path.clone()) {
-                log_change(&backend, logger, "set", &DocPath::new(&outcome.doc_path));
-            }
+        let written: BTreeSet<&str> = outcomes.iter().map(|o| o.doc_path.as_str()).collect();
+        for doc in written {
+            log_crdt_debug(logger, &backend, &DocPath::new(doc), "set");
         }
     }
-    logger.info(format!(
-        "{} {} document(s), {} property update(s)",
-        if write { "updated" } else { "previewed" },
-        docs.len(),
-        outcomes.len()
-    ));
     output.print(&outcomes, |outcomes| {
         print_set_outcomes(outcomes);
         if args.dry_run {
@@ -711,31 +621,38 @@ fn mv(args: &MvArgs, cli: &Cli, output: Output, logger: Logger) -> Result<(), Cl
     let mut backend = DataBackend::open(&root)?;
     let from = DocPath::new(&args.from);
     let to = DocPath::new(&args.to);
-    let plan = backend.move_with_links(&from, &to, false)?;
-    // A move always touches the moved document. Link rewrites add more.
-    let mut affected: BTreeSet<&str> = BTreeSet::from([plan.from.as_str()]);
-    affected.extend(plan.rewrites.iter().map(|item| item.doc_path.as_str()));
-    if args.dry_run {
-        output.print(&plan, print_move);
-        println!("(dry run — nothing written)");
-        return Ok(());
+    if args.dry_run || !args.apply {
+        let plan = backend.move_with_links(&from, &to, false)?;
+        if args.dry_run {
+            output.print(&plan, |plan| {
+                print_move(plan);
+                println!("(dry run — nothing written)");
+            });
+            return Ok(());
+        }
+        let multi = plan.rewrites.iter().any(|r| r.doc_path != plan.from);
+        confirm_multi_file(
+            multi,
+            args.apply,
+            "apply this move and rewrite inbound links?",
+            "preview only: re-run with --apply to rewrite multiple documents",
+            || {
+                output.print(&plan, print_move);
+                Ok(())
+            },
+        )?;
     }
-    confirm_multi_file(
-        affected.len() > 1,
-        args.apply,
-        "apply this move and rewrite inbound links?",
-        "preview only: re-run with --apply to rewrite multiple documents",
-        || output.print(&plan, print_move),
-    )?;
     let report = backend.move_with_links(&from, &to, true)?;
-    logger.debug(format!(
-        "loro change op=mv from={from} to={to} rewrites={}",
-        report.rewrites.len()
-    ));
-    for item in &report.rewrites {
-        log_change(&backend, logger, "mv-link", &DocPath::new(&item.doc_path));
+    if report.applied {
+        let moved_to = DocPath::new(report.to.as_str());
+        log_crdt_debug(logger, &backend, &moved_to, "mv");
+        for rewrite in &report.rewrites {
+            let rewritten = DocPath::new(rewrite.doc_path.as_str());
+            if rewritten != moved_to {
+                log_crdt_debug(logger, &backend, &rewritten, "mv.rewrite");
+            }
+        }
     }
-    logger.info(format!("moved {from} -> {to}"));
     output.print(&report, print_move);
     Ok(())
 }
@@ -770,43 +687,47 @@ fn lint(args: &LintArgs, cli: &Cli, output: Output, logger: Logger) -> Result<()
     let mut backend = DataBackend::open(&root)?;
     let paths: Vec<DocPath> = args.paths.iter().map(DocPath::new).collect();
     if args.fix {
-        let preview = backend.lint_fix(
-            &paths,
-            args.type_name.as_deref(),
-            args.rule.as_deref(),
-            false,
-        )?;
-        let affected: BTreeSet<&str> = preview
-            .actions
-            .iter()
-            .map(|action| action.doc_path.as_str())
-            .collect();
-        if args.dry_run {
-            output.print(&preview, print_lint_fix);
-            println!("(dry run — nothing written)");
-            return Ok(());
+        if args.dry_run || !args.apply {
+            let preview = backend.lint_fix(
+                &paths,
+                args.type_name.as_deref(),
+                args.rule.as_deref(),
+                false,
+            )?;
+            if args.dry_run {
+                output.print(&preview, |preview| {
+                    print_lint_fix(preview);
+                    println!("(dry run — nothing written)");
+                });
+                return Ok(());
+            }
+            let affected: BTreeSet<&str> = preview
+                .actions
+                .iter()
+                .map(|a| a.doc_path.as_str())
+                .collect();
+            confirm_multi_file(
+                affected.len() > 1,
+                args.apply,
+                "apply these lint fixes?",
+                "preview only: re-run with --apply to fix multiple documents",
+                || {
+                    output.print(&preview, print_lint_fix);
+                    Ok(())
+                },
+            )?;
         }
-        confirm_multi_file(
-            affected.len() > 1,
-            args.apply,
-            "apply these lint fixes?",
-            "preview only: re-run with --apply to fix multiple documents",
-            || output.print(&preview, print_lint_fix),
-        )?;
         let report = backend.lint_fix(
             &paths,
             args.type_name.as_deref(),
             args.rule.as_deref(),
             true,
         )?;
-        for path in &report.changed_files {
-            log_change(&backend, logger, "lint-fix", &DocPath::new(path));
+        if report.applied {
+            for path in &report.changed_files {
+                log_crdt_debug(logger, &backend, &DocPath::new(path.as_str()), "lint.fix");
+            }
         }
-        logger.info(format!(
-            "applied {} fix(es) across {} document(s)",
-            report.actions.len(),
-            report.changed_files.len()
-        ));
         output.print(&report, print_lint_fix);
         return Ok(());
     }
@@ -820,16 +741,17 @@ fn lint(args: &LintArgs, cli: &Cli, output: Output, logger: Logger) -> Result<()
 }
 
 fn print_lint(report: &LintReport) {
-    for finding in &report.findings {
+    for item in &report.findings {
+        let f = &item.finding;
         println!(
             "{}:{}:{}: {} {}{}: {}",
-            finding.doc_path,
-            finding.line,
-            finding.column,
-            finding.severity,
-            finding.rule,
-            if finding.fixable { " (fixable)" } else { "" },
-            finding.message
+            item.doc_path,
+            f.line,
+            f.column,
+            f.severity,
+            f.rule,
+            if f.fixable { " (fixable)" } else { "" },
+            f.message
         );
     }
     let (errors, warnings) = report.counts();
@@ -872,11 +794,16 @@ fn print_summary(report: &SummaryReport) {
         "  {} file(s), {} directories, {} document(s)",
         report.files, report.directories, report.documents
     );
-    for ty in &report.types {
-        println!("  type {}: {}", ty.name, ty.documents);
+    for (name, count) in &report.types {
+        println!("  type {name}: {count}");
     }
+    let prop_word = if report.properties.len() == 1 {
+        "property"
+    } else {
+        "properties"
+    };
     println!(
-        "  {} propertie(s), {} tag(s), {} task(s), {} link(s)",
+        "  {} {prop_word}, {} tag(s), {} task(s), {} link(s)",
         report.properties.len(),
         report.tags.len(),
         report.tasks,
@@ -888,8 +815,8 @@ fn print_summary(report: &SummaryReport) {
     );
     if !report.status.is_empty() {
         println!("  status:");
-        for status in &report.status {
-            println!("    {}: {}", status.status, status.documents);
+        for (status, count) in &report.status {
+            println!("    {status}: {count}");
         }
     }
     if !report.freshness.fresh {
@@ -905,8 +832,8 @@ fn rebuild(args: &RebuildArgs, cli: &Cli, output: Output, logger: Logger) -> Res
     let report = if args.no_vectors {
         backend.rebuild_index_preserving_vectors()?
     } else {
-        match hirn_data::tier3::vector::SqliteVectorIndex::open(backend.index().clone()) {
-            Ok(vectors) => match backend.rebuild_index_with_vectors(&vectors) {
+        match backend.open_vector_index() {
+            Ok(vectors) => match backend.rebuild_index_with_vectors(vectors.as_ref()) {
                 Ok(report) => report,
                 Err(DataError::Embedding(message)) => {
                     logger.warn(format!(
@@ -924,10 +851,6 @@ fn rebuild(args: &RebuildArgs, cli: &Cli, output: Output, logger: Logger) -> Res
             }
         }
     };
-    logger.info(format!(
-        "rebuilt {} document(s), vectors {}/{}",
-        report.documents, report.vectors_after, report.embeddable_blocks
-    ));
     output.print(&report, |report| {
         println!(
             "rebuilt {} document(s); vectors {}/{} ({:.0}%)",
@@ -1004,8 +927,6 @@ fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<
             let source = if event.kind == FileEventKind::Removed {
                 None
             } else {
-                // The callback receives a project-relative path; resolve it
-                // against the project root captured before the watcher thread.
                 let path = event.path.to_fs_path(&watch_root);
                 std::fs::read_to_string(path).ok()
             };
@@ -1024,7 +945,7 @@ fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<
     let maintenance_every = Duration::from_secs(args.maintenance_interval.max(1));
     let mut flush_deadline: Option<Instant> = None;
     let mut last_maintenance = Instant::now();
-    let mut pending_flush: BTreeMap<DocPath, (&'static str, bool)> = BTreeMap::new();
+    let mut pending_flush: BTreeSet<DocPath> = BTreeSet::new();
     let mut changed = 0usize;
     loop {
         if interrupted.load(Ordering::SeqCst) {
@@ -1035,79 +956,16 @@ fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<
         });
         match receiver.recv_timeout(timeout) {
             Ok((event, source)) => {
-                let path = event.path.clone();
-                let kind_name = event_kind_name(event.kind);
-                let already_indexed = backend.is_indexed(&path).unwrap_or(false);
-                let first_time = !already_indexed;
-                match (event.kind, source) {
-                    (FileEventKind::Removed, _) => {
-                        logger.debug(format!(
-                            "watch event: kind=removed doc={path} indexed={already_indexed}"
-                        ));
-                        pending_flush.remove(&path);
-                        match backend.delete(&path) {
-                            Ok(()) => {
-                                changed += 1;
-                                logger.info(format!("removed {path}"));
-                                logger.debug(format!("cleared Tier 2/3 state for {path}"));
-                            }
-                            Err(error) => logger.warn(format!("remove {path}: {error}")),
-                        }
-                    }
-                    (_, Some(source)) => {
-                        logger.debug(format!(
-                            "watch event: kind={kind_name} doc={path} bytes={} indexed={already_indexed}",
-                            source.len()
-                        ));
-                        let op = if args.live {
-                            "apply_external_edit"
-                        } else {
-                            "index_external_edit"
-                        };
-                        let result = if args.live {
-                            backend.apply_external_edit_ops(&path, &source).map(Some)
-                        } else {
-                            backend.index_external_edit_ops(&path, &source)
-                        };
-                        match result {
-                            Ok(Some(ops)) => {
-                                logger.debug(format!(
-                                    "crdt diff: doc={path} op={op} ops=[{}]",
-                                    format_block_ops(&ops)
-                                ));
-                                pending_flush
-                                    .entry(path.clone())
-                                    .and_modify(|entry| {
-                                        entry.0 = op;
-                                        entry.1 |= first_time;
-                                    })
-                                    .or_insert((op, first_time));
-                                let deadline =
-                                    *flush_deadline.get_or_insert_with(|| Instant::now() + flush);
-                                logger.debug(format!(
-                                    "queued flush: doc={path} op={op} first_time={first_time} pending={} flush_in_ms={}",
-                                    pending_flush.len(),
-                                    deadline
-                                        .saturating_duration_since(Instant::now())
-                                        .as_millis()
-                                ));
-                            }
-                            Ok(None) => {
-                                changed += 1;
-                                logger.info(format!(
-                                    "{} {path}",
-                                    if first_time { "indexed" } else { "changed" }
-                                ));
-                                logger.debug(format!(
-                                    "indexed {path} without Loro (kind={kind_name} first_time={first_time} bytes={})",
-                                    source.len()
-                                ));
-                            }
-                            Err(error) => logger.warn(format!("ingest {path}: {error}")),
-                        }
-                    }
-                    (_, None) => logger.warn(format!("could not read {path}")),
-                }
+                ingest_watch_event(
+                    &mut backend,
+                    event,
+                    source,
+                    &mut pending_flush,
+                    &mut flush_deadline,
+                    flush,
+                    &mut changed,
+                    logger,
+                );
                 if flush_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     flush_pending(&mut backend, &mut pending_flush, args.live, &mut changed, logger);
                     flush_deadline = None;
@@ -1126,63 +984,84 @@ fn watch(args: &WatchArgs, cli: &Cli, output: Output, logger: Logger) -> Result<
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    flush_pending(&mut backend, &mut pending_flush, args.live, &mut changed, logger);
     backend.stop_watching();
+    for (event, source) in receiver.try_iter() {
+        ingest_watch_event(
+            &mut backend,
+            event,
+            source,
+            &mut pending_flush,
+            &mut flush_deadline,
+            flush,
+            &mut changed,
+            logger,
+        );
+    }
+    flush_pending(&mut backend, &mut pending_flush, args.live, &mut changed, logger);
     if interrupted.load(Ordering::SeqCst)
         && let Err(error) = backend.flush_all()
     {
         logger.warn(format!("flush on shutdown: {error}"));
     }
     summary.changed = changed;
+    summary.documents = backend.document_count().unwrap_or(summary.documents);
+    summary.fresh = backend.check_freshness().map_or(summary.fresh, |f| f.fresh);
     output.print(&summary, print_watch_report);
     Ok(())
 }
 
-fn event_kind_name(kind: FileEventKind) -> &'static str {
-    match kind {
-        FileEventKind::Created => "created",
-        FileEventKind::Modified => "modified",
-        FileEventKind::Removed => "removed",
+#[allow(clippy::too_many_arguments)]
+fn ingest_watch_event(
+    backend: &mut DataBackend,
+    event: hirn_data::FileEvent,
+    source: Option<String>,
+    pending_flush: &mut BTreeSet<DocPath>,
+    flush_deadline: &mut Option<Instant>,
+    flush: Duration,
+    changed: &mut usize,
+    logger: Logger,
+) {
+    let path = event.path;
+    match (event.kind, source) {
+        (FileEventKind::Removed, _) => {
+            pending_flush.remove(&path);
+            match backend.delete(&path) {
+                Ok(()) => {
+                    *changed += 1;
+                    logger.info(format!("removed {path}"));
+                }
+                Err(error) => logger.warn(format!("remove {path}: {error}")),
+            }
+        }
+        (_, Some(source)) => match backend.apply_external_edit(&path, &source) {
+            Ok(()) => {
+                log_crdt_debug(logger, backend, &path, "external_edit");
+                pending_flush.insert(path);
+                flush_deadline.get_or_insert_with(|| Instant::now() + flush);
+            }
+            Err(error) => logger.warn(format!("ingest {path}: {error}")),
+        },
+        (_, None) => logger.warn(format!("could not read {path}")),
     }
-}
-
-fn format_block_ops(ops: &[hirn_data::tier1::diff::BlockOp]) -> String {
-    if ops.is_empty() {
-        return "frontmatter/noop".to_string();
-    }
-    ops.iter()
-        .map(|op| match op {
-            hirn_data::tier1::diff::BlockOp::Insert { index, .. } => format!("insert@{index}"),
-            hirn_data::tier1::diff::BlockOp::Delete { index } => format!("delete@{index}"),
-            hirn_data::tier1::diff::BlockOp::Update { index, .. } => format!("update@{index}"),
-            hirn_data::tier1::diff::BlockOp::Move { from, to } => format!("move@{from}->{to}"),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn flush_pending(
     backend: &mut DataBackend,
-    pending: &mut BTreeMap<DocPath, (&'static str, bool)>,
+    pending: &mut BTreeSet<DocPath>,
     live: bool,
     changed: &mut usize,
     logger: Logger,
 ) {
-    for (path, (op, first_time)) in std::mem::take(pending) {
+    for path in std::mem::take(pending) {
         if let Err(error) = backend.flush(&path) {
             logger.warn(format!("writeback {path}: {error}"));
         } else {
             *changed += 1;
-            logger.info(format!(
-                "{} {path}",
-                if first_time { "indexed" } else { "changed" }
-            ));
-            log_change(backend, logger, op, &path);
+            log_crdt_debug(logger, backend, &path, "flush");
+            logger.info(format!("changed {path}"));
         }
         if !live {
-            // Maintenance must not accumulate open documents.
             backend.release(&path);
-            logger.debug(format!("released {path} from memory"));
         }
     }
 }
@@ -1210,22 +1089,23 @@ fn startup_scan(
 }
 
 fn maintenance(backend: &mut DataBackend, logger: Logger) {
-    match backend.index_mut().checkpoint() {
-        Ok(()) => logger.debug("wal checkpoint"),
-        Err(error) => logger.warn(format!("wal checkpoint: {error}")),
+    if let Err(error) = backend.checkpoint_index() {
+        logger.warn(format!("index wal checkpoint: {error}"));
+    }
+    if let Err(error) = backend.checkpoint_crdt() {
+        logger.warn(format!("crdt wal checkpoint: {error}"));
     }
     match backend.compact_storage() {
-        Ok(0) => logger.debug("no CRDT deltas to compact"),
+        Ok(0) => {}
         Ok(count) => logger.info(format!("compacted {count} CRDT delta journal(s)")),
         Err(error) => logger.warn(format!("CRDT compaction: {error}")),
     }
-    match hirn_data::tier3::vector::SqliteVectorIndex::open(backend.index().clone()) {
-        Ok(vectors) => match backend.embed_pending(&vectors) {
+    if let Ok(vectors) = backend.open_vector_index() {
+        match backend.embed_pending(vectors.as_ref()) {
             Ok(0) => {}
             Ok(count) => logger.info(format!("embedded {count} changed chunk(s)")),
             Err(error) => logger.warn(format!("embedding pass: {error}")),
-        },
-        Err(error) => logger.debug(format!("embedding model unavailable: {error}")),
+        }
     }
 }
 
@@ -1264,32 +1144,27 @@ fn confirm_apply(prompt: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-fn parse_vars(values: &[String]) -> Result<std::collections::BTreeMap<String, String>, CliError> {
-    Ok(parse_pairs(values)?.into_iter().collect())
+fn split_kv(raw: &str) -> Result<(String, &str), CliError> {
+    raw.split_once('=')
+        .map(|(k, v)| (k.trim().to_string(), v))
+        .ok_or_else(|| CliError::user(format!("expected key=value, got `{raw}`")))
 }
 
 fn parse_pairs(values: &[String]) -> Result<Vec<(String, String)>, CliError> {
     values
         .iter()
-        .map(|value| {
-            value
-                .split_once('=')
-                .map(|(key, value)| (key.trim().to_string(), value.to_string()))
-                .ok_or_else(|| CliError::user(format!("expected key=value, got `{value}`")))
-        })
+        .map(|raw| split_kv(raw).map(|(k, v)| (k, v.to_string())))
         .collect()
 }
 
 fn parse_params(values: &[String]) -> Result<Vec<(String, Value)>, CliError> {
     values
         .iter()
-        .map(|value| {
-            let (key, raw) = value
-                .split_once('=')
-                .ok_or_else(|| CliError::user(format!("expected key=value, got `{value}`")))?;
+        .map(|raw| {
+            let (k, v) = split_kv(raw)?;
             Ok((
-                key.trim().to_string(),
-                serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string())),
+                k,
+                serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string())),
             ))
         })
         .collect()

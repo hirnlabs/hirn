@@ -1,46 +1,31 @@
-//! The error type shared by every tier and the RPC surface.
+//! Shared error type across tiers and RPC.
 
 use std::fmt;
 
-/// The crate's result type: every fallible operation returns [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Everything the data backend can fail with.
 #[derive(Debug)]
 pub enum Error {
-    /// The project directory or one of its files could not be read or written.
     Io {
-        /// Path the failing operation touched.
         path: String,
-        /// Underlying I/O failure.
         source: std::io::Error,
     },
-    /// Markdown parsing or frontmatter handling failed.
     Parse(String),
-    /// `schema.toml` could not be loaded.
     Schema(String),
-    /// The Loro engine rejected an operation.
     Loro(String),
-    /// A SQLite statement failed.
     Sqlite(String),
-    /// The graph engine rejected an operation.
     Graph(String),
-    /// Another process holds the graph engine's exclusive file lock.
     GraphLocked(String),
-    /// An embedding could not be produced.
     Embedding(String),
-    /// The caller asked for something that does not exist.
     NotFound(String),
-    /// The caller asked for something the backend refuses.
     Invalid(String),
-    /// The derived index is missing or out of date with Tier 1.
     StaleIndex(String),
-    /// The RPC envelope was malformed or named an unknown method.
+    /// Malformed RPC envelope or unknown method.
     Rpc(String),
+    Internal(String),
 }
 
 impl Error {
-    /// Wrap an I/O failure with the path it happened on.
     pub fn io(path: impl AsRef<std::path::Path>, source: std::io::Error) -> Self {
         Self::Io {
             path: path.as_ref().display().to_string(),
@@ -57,13 +42,13 @@ impl fmt::Display for Error {
             Self::Schema(msg) => write!(f, "schema error: {msg}"),
             Self::Loro(msg) => write!(f, "loro error: {msg}"),
             Self::Sqlite(msg) => write!(f, "sqlite error: {msg}"),
-            Self::Graph(msg) => write!(f, "graph error: {msg}"),
-            Self::GraphLocked(msg) => write!(f, "graph error: {msg}"),
+            Self::Graph(msg) | Self::GraphLocked(msg) => write!(f, "graph error: {msg}"),
             Self::Embedding(msg) => write!(f, "embedding error: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Invalid(msg) => write!(f, "invalid request: {msg}"),
             Self::StaleIndex(msg) => write!(f, "{msg}"),
             Self::Rpc(msg) => write!(f, "rpc error: {msg}"),
+            Self::Internal(msg) => write!(f, "internal error: {msg}"),
         }
     }
 }

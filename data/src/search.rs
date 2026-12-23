@@ -1,38 +1,21 @@
-//! Parser for the hyalo boolean query grammar.
-//!
-//! `find` evaluates the parsed tree against the FTS5 block index. Parsing here
-//! (rather than passing the string straight to `MATCH`) keeps hyalo's unusual
-//! precedence — `OR` binds tighter than `AND` — and makes `-term` negation
-//! possible on top of FTS5's binary `NOT`.
+//! Parser for the hyalo boolean query grammar (`OR` binds tighter than `AND`).
 
-/// A parsed full-text query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SearchNode {
-    /// A single word.
     Term(String),
-    /// A trailing-`*` prefix.
     Prefix(String),
-    /// A quoted phrase, with `~N` slop discarded.
     Phrase(String),
-    /// All children must match.
     And(Vec<SearchNode>),
-    /// Any child may match.
     Or(Vec<SearchNode>),
-    /// The child must not match.
     Not(Box<SearchNode>),
 }
 
 impl SearchNode {
-    /// Render one leaf as an FTS5 query. Parentheses, `AND`, `OR` and `NOT`
-    /// are never part of a leaf: only `Term`, `Prefix` and `Phrase` reach it.
     pub(crate) fn fts_leaf(&self) -> String {
         match self {
-            SearchNode::Term(term) => format!("\"{}\"", escape(term)),
+            SearchNode::Term(term) | SearchNode::Phrase(term) => format!("\"{}\"", escape(term)),
             SearchNode::Prefix(prefix) => format!("\"{}\"*", escape(prefix)),
-            SearchNode::Phrase(phrase) => format!("\"{}\"", escape(phrase)),
-            SearchNode::And(_) | SearchNode::Or(_) | SearchNode::Not(_) => {
-                unreachable!("composite nodes are not FTS leaves")
-            }
+            _ => unreachable!("not an FTS leaf"),
         }
     }
 }
@@ -41,17 +24,7 @@ fn escape(text: &str) -> String {
     text.replace('"', "\"\"")
 }
 
-/// Parse a hyalo search query.
-///
-/// Grammar, loosest binding first:
-///
-/// ```text
-/// query   := and_expr
-/// and_expr:= or_expr ( ["AND"] or_expr )*
-/// or_expr := unary ( "OR" unary )*
-/// unary   := "-" unary | primary
-/// primary := WORD | PREFIX* | "PHRASE" | "(" and_expr ")"
-/// ```
+/// Grammar (loosest first): `and_expr`, `or_expr`, `-unary`, `WORD | PREFIX* | "PHRASE" | (and_expr)`.
 pub(crate) fn parse(input: &str) -> Result<SearchNode, String> {
     let tokens = lex(input)?;
     if tokens.is_empty() {
@@ -104,8 +77,7 @@ fn lex(input: &str) -> Result<Vec<Token>, String> {
                 if !closed {
                     return Err("unterminated quote in search query".into());
                 }
-                // Hyalo accepts `"phrase"~N` slop. FTS5 has no direct slop
-                // suffix, so consume it and search the phrase itself.
+                // Consume optional `"phrase"~N` slop; FTS5 has no slop suffix.
                 if chars.peek() == Some(&'~') {
                     chars.next();
                     while chars.peek().is_some_and(char::is_ascii_digit) {

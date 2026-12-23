@@ -1,92 +1,46 @@
-//! Tier 1 — canonical Markdown: parsing, projection, schema, block diffing.
-//!
-//! Owns `hyalo-core` and `hyalo-mdlint`. Nothing here knows about Loro or
-//! SQLite; the only outward door is the [`MarkdownProjection`] trait.
+//! Tier 1 — canonical Markdown parsing, rendering, links, schema, and linting.
 
-use hyalo_core::schema::SchemaConfig;
+use std::collections::{HashMap, HashSet};
+
+use indexmap::IndexMap;
 
 use crate::error::{Error, Result};
-use crate::projection::{DocumentSnapshot, MarkdownProjection};
-use crate::types::{Block, BlockId, BlockKind, DocPath, PropertyValue};
+use crate::types::{Block, BlockId, BlockKind, DocumentSnapshot, PropertyValue};
 
-pub use crate::diff;
 pub mod links;
 pub mod lint;
 pub mod render;
 pub mod schema;
 
-/// The V1 projection: CommonMark + GFM with YAML frontmatter.
-#[derive(Debug, Clone, Default)]
-pub struct HyaloProjection {
-    /// Schema used for validation, when a project was loaded.
-    pub schema: Option<SchemaConfig>,
-}
+/// Parse a Markdown document into frontmatter and blocks using `hyalo-core` framing.
+pub fn parse_document(source: &str) -> Result<DocumentSnapshot> {
+    let (body, properties) = parse_frame_and_props(source, true)?;
+    let frontmatter = properties
+        .into_iter()
+        .map(|(key, value)| (key, PropertyValue::from_json(&value)))
+        .collect();
 
-impl HyaloProjection {
-    /// A projection with no schema attached.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Attach a schema for validation.
-    pub fn with_schema(schema: SchemaConfig) -> Self {
-        Self {
-            schema: Some(schema),
-        }
-    }
-}
-
-impl MarkdownProjection for HyaloProjection {
-    fn parse(&self, doc: &DocPath, source: &str) -> Result<DocumentSnapshot> {
-        parse_document(doc, source)
-    }
-
-    fn render(
-        &self,
-        doc: &DocPath,
-        snapshot: &DocumentSnapshot,
-        linked_blocks: &[String],
-    ) -> Result<String> {
-        render::render_document(doc, snapshot, linked_blocks)
-    }
-}
-
-/// Parse a Markdown document into frontmatter and blocks.
-///
-/// Frontmatter is read with `hyalo-core`'s framing parser so byte offsets,
-/// BOMs and CRLF files behave exactly as they do for the rest of the hyalo
-/// toolchain.
-pub fn parse_document(doc: &DocPath, source: &str) -> Result<DocumentSnapshot> {
-    let _ = doc;
-    let frame = hyalo_core::frontmatter::DocumentFrame::parse(source)
-        .map_err(|e| Error::Parse(e.to_string()))?;
-
-    let frontmatter = match frame.yaml(source.as_bytes()) {
-        Some(yaml) => {
-            let text = std::str::from_utf8(yaml)
-                .map_err(|e| Error::Parse(format!("frontmatter is not UTF-8: {e}")))?;
-            hyalo_core::frontmatter::parse_yaml_map(text)
-                .map_err(|e| Error::Parse(e.to_string()))?
-                .into_iter()
-                .map(|(key, value)| (key, PropertyValue::from_json(&value)))
-                .collect()
-        }
-        None => Vec::new(),
+    let (mut blocks, anchor_map) = parse_blocks_with_anchors(&body);
+    let ids: Vec<BlockId> = {
+        let mut occurrences = HashMap::new();
+        let mut seen = HashSet::new();
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, block)| {
+                let det = next_deterministic_id(&mut occurrences, block);
+                if let Some(explicit) = anchor_map.get(&idx)
+                    && seen.insert(explicit.clone())
+                {
+                    explicit.clone()
+                } else {
+                    det
+                }
+            })
+            .collect()
     };
-
-    let body = frame.body(source.as_bytes()).unwrap_or_default();
-    let (stripped_body, anchor_map) = extract_block_anchors(&String::from_utf8_lossy(body));
-    let mut blocks = parse_blocks(&stripped_body);
-    let mut occurrences: std::collections::HashMap<(String, String), usize> =
-        std::collections::HashMap::new();
-    for (idx, block) in blocks.iter_mut().enumerate() {
-        let key = (block.kind.as_str().to_string(), block.text.clone());
-        let occurrence = *occurrences.entry(key).and_modify(|n| *n += 1).or_insert(0);
-        if let Some(preserved_id) = anchor_map.get(&idx) {
-            block.id = preserved_id.clone();
-        } else {
-            block.id = BlockId::deterministic(block.kind.as_str(), &block.text, occurrence);
-        }
+    for (block, id) in blocks.iter_mut().zip(ids) {
+        block.id = id;
     }
     Ok(DocumentSnapshot {
         frontmatter,
@@ -94,48 +48,54 @@ pub fn parse_document(doc: &DocPath, source: &str) -> Result<DocumentSnapshot> {
     })
 }
 
-/// Extract `<!-- ^block-id -->` comments paired with the preceding block index.
-fn extract_block_anchors(body: &str) -> (String, std::collections::HashMap<usize, BlockId>) {
-    let mut out = String::with_capacity(body.len());
-    let mut anchors = std::collections::HashMap::new();
-    let mut block_index = 0usize;
-    let mut prev_was_empty = true;
-
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("<!-- ^") && trimmed.ends_with("-->") {
-            let id_str = trimmed
-                .strip_prefix("<!-- ^")
-                .and_then(|s| s.strip_suffix("-->"))
-                .unwrap_or("")
-                .trim();
-            if !id_str.is_empty() && block_index > 0 {
-                anchors.insert(block_index - 1, BlockId::new(id_str));
+pub(crate) fn parse_frame_and_props(
+    source: &str,
+    strict_yaml: bool,
+) -> Result<(String, IndexMap<String, serde_json::Value>)> {
+    let frame = hyalo_core::frontmatter::DocumentFrame::parse(source)
+        .map_err(|e| Error::Parse(e.to_string()))?;
+    let properties = match frame.yaml(source.as_bytes()) {
+        Some(yaml) => match std::str::from_utf8(yaml) {
+            Ok(text) => match hyalo_core::frontmatter::parse_yaml_map(text) {
+                Ok(map) => map,
+                Err(e) if strict_yaml => return Err(Error::Parse(e.to_string())),
+                Err(_) => IndexMap::new(),
+            },
+            Err(e) if strict_yaml => {
+                return Err(Error::Parse(format!("frontmatter is not UTF-8: {e}")));
             }
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            prev_was_empty = true;
-        } else if prev_was_empty {
-            block_index += 1;
-            prev_was_empty = false;
-        }
-
-        out.push_str(line);
-        out.push('\n');
-    }
-    (out, anchors)
+            Err(_) => IndexMap::new(),
+        },
+        None => IndexMap::new(),
+    };
+    let body = frame.body(source.as_bytes()).unwrap_or_default();
+    Ok((String::from_utf8_lossy(body).into_owned(), properties))
 }
 
-/// Split a Markdown body into blocks at blank-line boundaries.
-///
-/// Consecutive non-blank lines form one block, which is what the block-level
-/// Myers diff in [`diff`] operates on. A heading and a fenced code block are
-/// each their own block, because the two kinds the CRDT schema addresses most
-/// precisely are those.
-pub fn parse_blocks(body: &str) -> Vec<Block> {
+pub(crate) fn fence_marker(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("```") {
+        Some("```")
+    } else if trimmed.starts_with("~~~") {
+        Some("~~~")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn next_deterministic_id<'a>(
+    occurrences: &mut HashMap<(&'a str, &'a str), usize>,
+    block: &'a Block,
+) -> BlockId {
+    let key = (block.kind.as_str(), block.text.as_str());
+    let occ = *occurrences.entry(key).and_modify(|n| *n += 1).or_insert(0);
+    BlockId::deterministic(key.0, key.1, occ)
+}
+
+/// Split a Markdown body into blocks at blank-line boundaries, keeping fences and headings discrete.
+fn parse_blocks_with_anchors(body: &str) -> (Vec<Block>, HashMap<usize, BlockId>) {
     let mut blocks = Vec::new();
+    let mut anchors = HashMap::new();
     let mut current: Vec<&str> = Vec::new();
     let mut fence: Option<&str> = None;
 
@@ -158,13 +118,21 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
             }
             continue;
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        if let Some(id_str) = line
+            .trim()
+            .strip_prefix("<!-- ^")
+            .and_then(|s| s.strip_suffix("-->"))
+            .map(str::trim)
+        {
             flush(&mut current, &mut blocks);
-            fence = Some(if trimmed.starts_with("```") {
-                "```"
-            } else {
-                "~~~"
-            });
+            if !id_str.is_empty() && !blocks.is_empty() {
+                anchors.insert(blocks.len() - 1, BlockId::new(id_str));
+            }
+            continue;
+        }
+        if let Some(marker) = fence_marker(trimmed) {
+            flush(&mut current, &mut blocks);
+            fence = Some(marker);
             current.push(line);
             continue;
         }
@@ -181,7 +149,7 @@ pub fn parse_blocks(body: &str) -> Vec<Block> {
         current.push(line);
     }
     flush(&mut current, &mut blocks);
-    blocks
+    (blocks, anchors)
 }
 
 fn is_atx_heading(line: &str) -> bool {
@@ -199,7 +167,7 @@ fn classify_block(text: &str) -> Block {
         block
             .meta
             .insert("level".into(), serde_json::Value::from(level));
-    } else if first.starts_with("```") || first.starts_with("~~~") {
+    } else if fence_marker(first).is_some() {
         block.kind = BlockKind::Code;
         let info = first.trim_matches(|c| c == '`' || c == '~').trim();
         if !info.is_empty() {
@@ -226,16 +194,10 @@ fn classify_block(text: &str) -> Block {
 }
 
 fn task_state(line: &str) -> Option<bool> {
-    let rest = line.trim_start().strip_prefix(['-', '*', '+'])?;
-    let rest = rest.trim_start();
-    if let Some(after) = rest.strip_prefix("[ ]") {
-        let _ = after;
+    let rest = line.trim_start().strip_prefix(['-', '*', '+'])?.trim_start();
+    if rest.starts_with("[ ]") {
         Some(false)
-    } else if rest
-        .strip_prefix("[x]")
-        .or_else(|| rest.strip_prefix("[X]"))
-        .is_some()
-    {
+    } else if rest.starts_with("[x]") || rest.starts_with("[X]") {
         Some(true)
     } else {
         None
@@ -249,4 +211,52 @@ fn is_list_item(line: &str) -> bool {
     }
     let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
     digits > 0 && trimmed[digits..].starts_with(['.', ')'])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_after_fenced_code_with_blank_line_attaches_to_paragraph() {
+        let md = "```rust\nlet a = 1;\n\nlet b = 2;\n```\n\nAfter fence.\n<!-- ^p1 -->\n";
+        let doc = parse_document(md).unwrap();
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].kind, BlockKind::Code);
+        assert_eq!(doc.blocks[1].text, "After fence.");
+        assert_eq!(doc.blocks[1].id, BlockId::new("p1"));
+    }
+
+    #[test]
+    fn anchor_comment_inside_fenced_code_stays_literal() {
+        let md = "```markdown\n<!-- ^fake -->\n```\n";
+        let doc = parse_document(md).unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].kind, BlockKind::Code);
+        assert!(doc.blocks[0].text.contains("<!-- ^fake -->"));
+        assert_ne!(doc.blocks[0].id, BlockId::new("fake"));
+    }
+
+    #[test]
+    fn anchor_after_unspaced_atx_heading_and_paragraph() {
+        let md = "# H1\nPara\n<!-- ^p2 -->\n";
+        let doc = parse_document(md).unwrap();
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].kind, BlockKind::Heading);
+        assert_eq!(doc.blocks[1].kind, BlockKind::Paragraph);
+        assert_eq!(doc.blocks[1].text, "Para");
+        assert_eq!(doc.blocks[1].id, BlockId::new("p2"));
+    }
+
+    #[test]
+    fn duplicate_explicit_anchor_falls_back_to_deterministic_id() {
+        let md = "First.\n<!-- ^dup -->\n\nSecond.\n<!-- ^dup -->\n";
+        let doc = parse_document(md).unwrap();
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].id, BlockId::new("dup"));
+        assert_eq!(
+            doc.blocks[1].id,
+            BlockId::deterministic("paragraph", "Second.", 0)
+        );
+    }
 }

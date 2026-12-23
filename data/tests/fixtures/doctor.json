@@ -10,9 +10,8 @@
   },
   "vectors": 0,
   "embeddable_blocks": 8,
-  "orphaned_loro": [],
+  "orphaned_crdt_docs": [],
   "orphaned_deltas": [],
-  "stale_temp_files": [],
   "issues": [],
   "warnings": [
     "vector index is empty; run `rebuild` to embed 8 block(s)"

@@ -11,45 +11,28 @@ use crate::error::{Error, Result};
 use crate::search::{SearchNode, parse as parse_search};
 use crate::tier1::schema::{matches_property_filters, parse_property_filters};
 
-/// Selectors for `find`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindQuery {
-    /// Boolean full-text query, in the hyalo/FTS5 grammar.
     pub text: Option<String>,
-    /// Hyalo property filters (`status=todo`, `priority>=3`, `!archived`).
     pub properties: Vec<String>,
-    /// Tags that must be present.
     pub tags: Vec<String>,
-    /// Type folder name.
     pub type_name: Option<String>,
-    /// Glob against the project-relative path.
     pub glob: Option<String>,
-    /// Maximum hits. `None` uses the caller's default.
     pub limit: Option<usize>,
-    /// Return every hit.
     pub all: bool,
-    /// Return document paths only.
     pub filenames_only: bool,
 }
 
-/// One `find` hit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FindHit {
-    /// Project-relative path.
     pub doc_path: String,
-    /// Document title, when present.
     pub title: Option<String>,
-    /// Type folder, when the document has one.
     pub type_name: Option<String>,
-    /// Matching block, for text hits.
     pub block_id: Option<String>,
-    /// Matching text or snippet.
     pub text: Option<String>,
-    /// BM25 score for text hits.
     pub score: Option<f64>,
 }
 
-/// Best block hit for a document after evaluating a boolean search tree.
 #[derive(Debug, Clone)]
 struct TextHit {
     block_id: Option<String>,
@@ -58,27 +41,22 @@ struct TextHit {
 }
 
 impl DataBackend {
-    /// Resolve selectors for a write.
-    ///
-    /// A concurrent writer can have rewritten a file but not yet committed its
-    /// index. Wait briefly for that writer instead of failing the whole
-    /// multi-process edit, then fall back to the normal stale-index error.
+    /// Resolve selectors for a write, briefly retrying `StaleIndex` while a
+    /// concurrent writer finishes committing.
     pub fn find_for_write(&self, query: &FindQuery) -> Result<Vec<FindHit>> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.find(query) {
                 Ok(hits) => return Ok(hits),
-                Err(error) => {
-                    if !matches!(error, Error::StaleIndex(_)) || Instant::now() >= deadline {
-                        return Err(error);
-                    }
+                Err(error) if matches!(error, Error::StaleIndex(_)) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(25));
                 }
+                Err(error) => return Err(error),
             }
         }
     }
 
-    /// Full-text, property, tag, type and glob search over Tier 3.
+    /// Full-text, property, tag, type, and glob search over Tier 3.
     pub fn find(&self, query: &FindQuery) -> Result<Vec<FindHit>> {
         self.ensure_fresh()?;
         let limit = if query.all {
@@ -96,21 +74,16 @@ impl DataBackend {
             candidates.retain(|(path, _, _)| glob_match(glob, path));
         }
 
-        let universe: HashSet<String> =
-            candidates.iter().map(|(path, _, _)| path.clone()).collect();
-        let (text_matches, mut text_hits) =
-            if let Some(text) = query.text.as_deref().filter(|text| !text.trim().is_empty()) {
-                let node = parse_search(text).map_err(Error::Invalid)?;
-                self.evaluate_text_query(&node, &universe)?
-            } else {
-                (universe, HashMap::new())
-            };
-        if query.text.is_some() {
-            candidates.retain(|(path, _, _)| text_matches.contains(path));
+        let mut text_hits = HashMap::new();
+        if let Some(text) = query.text.as_deref().filter(|t| !t.trim().is_empty()) {
+            let universe: HashSet<String> =
+                candidates.iter().map(|(path, _, _)| path.clone()).collect();
+            let node = parse_search(text).map_err(Error::Invalid)?;
+            let matched = self.evaluate_text_node(&node, &universe, true, &mut text_hits)?;
+            candidates.retain(|(path, _, _)| matched.contains(path));
         }
 
-        let needs_props = !filters.is_empty() || !query.tags.is_empty();
-        let all_props = if needs_props {
+        let all_props = if !filters.is_empty() || !query.tags.is_empty() {
             Some(self.index.all_document_properties()?)
         } else {
             None
@@ -148,21 +121,8 @@ impl DataBackend {
         Ok(out)
     }
 
-    fn evaluate_text_query(
-        &self,
-        node: &SearchNode,
-        universe: &HashSet<String>,
-    ) -> Result<(HashSet<String>, HashMap<String, TextHit>)> {
-        let mut hits = HashMap::new();
-        let matched = self.evaluate_text_node(node, universe, true, &mut hits)?;
-        Ok((matched, hits))
-    }
-
-    /// Evaluate the hyalo boolean tree over document sets.
-    ///
-    /// FTS5 has no unary `NOT`, so each leaf is queried separately and the
-    /// tree is combined with set algebra. Negated leaves never contribute a
-    /// snippet or score.
+    /// Evaluate the boolean search tree over document sets (negated leaves do
+    /// not contribute snippets or scores).
     fn evaluate_text_node(
         &self,
         node: &SearchNode,
@@ -221,17 +181,28 @@ impl DataBackend {
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
-    fn inner(pattern: &[u8], text: &[u8]) -> bool {
-        if pattern.is_empty() {
-            return text.is_empty();
-        }
-        match pattern[0] {
-            b'*' => inner(&pattern[1..], text) || (!text.is_empty() && inner(pattern, &text[1..])),
-            b'?' => !text.is_empty() && inner(&pattern[1..], &text[1..]),
-            byte => !text.is_empty() && text[0] == byte && inner(&pattern[1..], &text[1..]),
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, ti));
+        } else {
+            return false;
         }
     }
-    inner(pattern.as_bytes(), text.as_bytes())
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]
@@ -243,7 +214,6 @@ mod tests {
     fn find_sorts_by_bm25_before_truncating_to_limit() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("notes")).unwrap();
-        // Alphabetically earlier doc has one weak match; later doc has dense matches.
         std::fs::write(
             dir.path().join("notes/a-weak.md"),
             "---\ntitle: Weak\n---\n\nquartz mixed with lots of unrelated filler words one two three four five six seven eight nine ten.\n",

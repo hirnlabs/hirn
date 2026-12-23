@@ -11,28 +11,19 @@ use crate::types::DocPath;
 
 pub use crate::tier1::links::LinkRewrite;
 
-/// Plan or result of moving one document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveReport {
-    /// Source path.
     pub from: String,
-    /// Destination path.
     pub to: String,
-    /// Inbound link rewrites.
     pub rewrites: Vec<LinkRewrite>,
-    /// Ambiguous or skipped link targets.
     pub warnings: Vec<String>,
-    /// New type, when the destination changes type folders.
     pub new_type: Option<String>,
-    /// True when the move was written.
     pub applied: bool,
 }
 
 impl DataBackend {
-    /// Move one document and rewrite every inbound link.
-    ///
-    /// `apply == false` returns the plan without touching any file. Ambiguous
-    /// bare-stem links are reported in `warnings` and left untouched.
+    /// Move a document and rewrite inbound links. Ambiguous bare-stem links
+    /// are reported in `warnings` and left untouched.
     pub fn move_with_links(
         &mut self,
         from: &DocPath,
@@ -66,22 +57,46 @@ impl DataBackend {
                 rewrite_snapshot(&snapshot, from, to, &doc, &stem_counts);
             rewrites.append(&mut changes);
             warnings.append(&mut doc_warnings);
-            if rewritten != snapshot {
-                rewritten_docs.push((doc, rewritten));
+            let changed_blocks: Vec<(crate::types::BlockId, String)> = snapshot
+                .blocks
+                .iter()
+                .zip(&rewritten.blocks)
+                .filter(|(old, new)| old.text != new.text)
+                .map(|(_, new)| (new.id.clone(), new.text.clone()))
+                .collect();
+            let changed_props: Vec<(String, crate::types::PropertyValue)> = snapshot
+                .frontmatter
+                .iter()
+                .zip(&rewritten.frontmatter)
+                .filter(|(old, new)| old.1 != new.1)
+                .map(|(_, (k, v))| (k.clone(), v.clone()))
+                .collect();
+            if !changed_blocks.is_empty() || !changed_props.is_empty() {
+                rewritten_docs.push((doc, changed_blocks, changed_props));
             }
         }
 
         if apply {
-            for (doc, rewritten) in rewritten_docs {
+            for (doc, changed_blocks, changed_props) in rewritten_docs {
+                let was_open = self.open.contains_key(&doc);
                 self.load(&doc)?;
-                for block in &rewritten.blocks {
-                    self.open_doc(&doc)?
-                        .set_block_text(&block.id, &block.text)?;
+                {
+                    let document = self.open_doc(&doc)?;
+                    for (id, text) in &changed_blocks {
+                        document.set_block_text(id, text)?;
+                    }
+                    for (key, value) in &changed_props {
+                        document.set_property(key, value)?;
+                    }
                 }
-                for (key, value) in &rewritten.frontmatter {
-                    self.open_doc(&doc)?.set_property(key, value)?;
+                if changed_blocks.is_empty() {
+                    self.flush_frontmatter(&doc)?;
+                } else {
+                    self.flush(&doc)?;
                 }
-                self.flush(&doc)?;
+                if !was_open {
+                    self.release(&doc);
+                }
             }
             self.move_document(from, to, new_type.clone())?;
         }

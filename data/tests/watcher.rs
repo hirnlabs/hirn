@@ -1,29 +1,30 @@
-//! Watcher debounce and write-echo suppression.
+//! Watcher debounce and ignore rules.
 
-use std::io::Write;
+mod common;
+
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use hirn_data::tier2::watch::{EchoGuard, FileEventKind};
-use hirn_data::{FileEvent, Watcher};
+use common::write_file;
+use hirn_data::{FileEvent, FileEventKind, Watcher};
 
-fn write_file(path: &std::path::Path, contents: &str) {
-    let mut file = std::fs::File::create(path).unwrap();
-    file.write_all(contents.as_bytes()).unwrap();
+fn start_watcher(path: &Path) -> (Watcher, mpsc::Receiver<FileEvent>) {
+    let (sender, receiver) = mpsc::channel();
+    let watcher = Watcher::start(path, move |event: FileEvent| {
+        let _ = sender.send(event);
+    })
+    .unwrap();
+    // Give the platform watcher a moment to attach before the first write.
+    std::thread::sleep(Duration::from_millis(300));
+    (watcher, receiver)
 }
 
 #[test]
 fn external_markdown_edits_are_reported() {
     let dir = tempfile::tempdir().unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let watcher = Watcher::start(dir.path(), move |event: FileEvent| {
-        let _ = sender.send(event);
-    })
-    .unwrap();
-
-    // Give the platform watcher a moment to attach before the first write.
-    std::thread::sleep(Duration::from_millis(300));
-    write_file(&dir.path().join("note.md"), "# hello\n");
+    let (_watcher, receiver) = start_watcher(dir.path());
+    write_file(dir.path(), "note.md", "# hello\n");
 
     let event = receiver
         .recv_timeout(Duration::from_secs(10))
@@ -33,7 +34,6 @@ fn external_markdown_edits_are_reported() {
         event.kind,
         FileEventKind::Created | FileEventKind::Modified
     ));
-    drop(watcher);
 }
 
 #[test]
@@ -44,60 +44,35 @@ fn relative_root_still_reports_markdown_edits() {
         .tempdir_in(&cwd)
         .unwrap();
     let relative = dir.path().strip_prefix(&cwd).unwrap().to_path_buf();
-    assert!(!relative.is_absolute(), "the test must use a relative root");
+    assert!(!relative.is_absolute());
 
-    let (sender, receiver) = mpsc::channel();
-    let watcher = Watcher::start(&relative, move |event: FileEvent| {
-        let _ = sender.send(event);
-    })
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    write_file(&dir.path().join("note.md"), "# relative root\n");
+    let (_watcher, receiver) = start_watcher(&relative);
+    write_file(dir.path(), "note.md", "# relative root\n");
 
     let event = receiver
         .recv_timeout(Duration::from_secs(10))
         .expect("a relative watch root still reports events");
     assert_eq!(event.path.as_str(), "note.md");
-    drop(watcher);
 }
 
 #[test]
 fn non_markdown_and_hidden_paths_are_ignored() {
     let dir = tempfile::tempdir().unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let watcher = Watcher::start(dir.path(), move |event: FileEvent| {
-        let _ = sender.send(event);
-    })
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let (_watcher, receiver) = start_watcher(dir.path());
 
-    write_file(&dir.path().join("notes.json"), "{}\n");
-    std::fs::create_dir_all(dir.path().join(".hirn")).unwrap();
-    write_file(&dir.path().join(".hirn").join("cache.md"), "# hidden\n");
+    write_file(dir.path(), "notes.json", "{}\n");
+    write_file(dir.path(), ".hirn/cache.md", "# hidden\n");
 
-    assert!(
-        receiver.recv_timeout(Duration::from_millis(700)).is_err(),
-        "neither JSON nor .hirn/ content is surfaced"
-    );
-    drop(watcher);
+    assert!(receiver.recv_timeout(Duration::from_millis(700)).is_err());
 }
 
 #[test]
 fn rapid_edits_are_coalesced_into_one_event() {
     let dir = tempfile::tempdir().unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let watcher = Watcher::start(dir.path(), move |event: FileEvent| {
-        let _ = sender.send(event);
-    })
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let (_watcher, receiver) = start_watcher(dir.path());
 
-    // Five saves inside one debounce window must arrive as one event.
     for revision in 0..5 {
-        write_file(
-            &dir.path().join("burst.md"),
-            &format!("# revision {revision}\n"),
-        );
+        write_file(dir.path(), "burst.md", &format!("# revision {revision}\n"));
         std::thread::sleep(Duration::from_millis(10));
     }
 
@@ -111,26 +86,5 @@ fn rapid_edits_are_coalesced_into_one_event() {
         assert_eq!(event.path.as_str(), "burst.md");
         count += 1;
     }
-    assert_eq!(count, 1, "a burst of writes is one debounced event");
-    drop(watcher);
-}
-
-#[test]
-fn echo_guard_recognises_our_own_write_once() {
-    let guard = EchoGuard::default();
-    let path = std::path::Path::new("notes/note.md");
-    guard.expect(path, "written by us");
-
-    assert!(
-        guard.consume_echo(path, "written by us"),
-        "the backend's own write is suppressed"
-    );
-    assert!(
-        !guard.consume_echo(path, "written by us"),
-        "suppression is one-shot, so a later identical edit still counts"
-    );
-    assert!(
-        !guard.consume_echo(path, "edited elsewhere"),
-        "a different payload is an external edit"
-    );
+    assert_eq!(count, 1);
 }

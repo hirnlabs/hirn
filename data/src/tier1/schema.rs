@@ -1,11 +1,4 @@
 //! Type folder discovery and `schema.toml` loading.
-//!
-//! A type folder is a project directory holding a `schema.toml`. Its directory
-//! name is the type name, and every declared property gets a generated
-//! `type_<name>` SQLite view plus a partial index on `properties` (HIR-79).
-//!
-//! These types live in Tier 1 because a type folder is a Markdown convention
-//! first; Tier 3 consumes them when it builds its views.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,64 +10,45 @@ use serde::Deserialize;
 use crate::error::{Error, Result};
 use crate::types::{PropertyType, PropertyValue, TypeName};
 
-/// The raw `schema.toml` shape.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawTypeSchema {
-    /// Property keys that must be present in every document of this type.
     #[serde(default)]
     pub required: Vec<String>,
-    /// Filename template for new documents of this type.
     #[serde(default)]
     pub filename: Option<String>,
-    /// Required body sections in order, each `"## Heading"`.
     #[serde(default, alias = "required-sections")]
     pub required_sections: Vec<String>,
-    /// Default values applied to new documents.
     #[serde(default)]
-    pub defaults: std::collections::BTreeMap<String, String>,
-    /// Per-property declarations.
+    pub defaults: BTreeMap<String, String>,
     #[serde(default)]
-    pub properties: std::collections::BTreeMap<String, RawProperty>,
+    pub properties: BTreeMap<String, RawProperty>,
 }
 
-/// One declared property, including its optional validation constraints.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawProperty {
-    /// One of `string`, `number`, `boolean`, `date`, `datetime`, `datetime-tz`,
-    /// `list`, `enum`, `object-list`.
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
-    /// Allowed values for an `enum` property.
     #[serde(default)]
     pub values: Vec<String>,
-    /// Regex a `string` value must match.
     #[serde(default)]
     pub pattern: Option<String>,
-    /// Inclusive minimum length of a `string` value.
     #[serde(default)]
     pub min_length: Option<usize>,
-    /// Inclusive maximum length of a `string` value.
     #[serde(default)]
     pub max_length: Option<usize>,
-    /// Inclusive minimum of a `number` value.
     #[serde(default)]
     pub minimum: Option<f64>,
-    /// Inclusive maximum of a `number` value.
     #[serde(default)]
     pub maximum: Option<f64>,
-    /// Keys every `object-list` item must carry.
     #[serde(default)]
     pub required_keys: Vec<String>,
-    /// When set, the only keys an `object-list` item may carry.
     #[serde(default)]
     pub allowed_keys: Option<Vec<String>>,
-    /// Per-key regexes applied to `object-list` item values.
     #[serde(default)]
     pub key_patterns: IndexMap<String, String>,
 }
 
 impl RawProperty {
-    /// Normalised property value type, if declared.
     pub fn property_type(&self) -> Option<PropertyType> {
         self.kind
             .as_deref()
@@ -82,14 +56,10 @@ impl RawProperty {
     }
 }
 
-/// A loaded type folder.
 #[derive(Debug, Clone)]
 pub struct TypeFolder {
-    /// Type name, derived from the folder's directory name.
     pub name: TypeName,
-    /// Directory, relative to the project root, forward-slashed.
     pub dir: String,
-    /// Parsed `schema.toml`.
     pub schema: RawTypeSchema,
 }
 
@@ -111,12 +81,10 @@ impl TypeFolder {
         })
     }
 
-    /// Declared property names, sorted.
     pub fn property_names(&self) -> Vec<String> {
         self.schema.properties.keys().cloned().collect()
     }
 
-    /// Normalised property value type for a declared property key.
     pub fn property_type(&self, property: &str) -> Option<PropertyType> {
         self.schema
             .properties
@@ -124,51 +92,66 @@ impl TypeFolder {
             .and_then(RawProperty::property_type)
     }
 
-    /// The SQLite storage class for one declared property.
     pub fn property_sql_type(&self, property: &str) -> &'static str {
-        match self.property_type(property) {
-            Some(PropertyType::Number) => "REAL",
-            Some(PropertyType::Boolean) => "INTEGER",
-            _ => "TEXT",
-        }
+        self.property_type(property)
+            .filter(|t| *t != PropertyType::Null)
+            .map_or("TEXT", |t| t.sql_type())
     }
 }
 
-/// Every type folder below `project_root`, ignoring `.hirn/` and `.git/`.
-pub fn discover(project_root: &Path) -> Result<Vec<TypeFolder>> {
-    let mut found = Vec::new();
-    let mut stack = vec![project_root.to_path_buf()];
+/// Walk non-ignored entries below `root`.
+pub(crate) fn walk_project(
+    root: &Path,
+    mut visit: impl FnMut(&Path, &str) -> Result<()>,
+) -> Result<()> {
+    let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir).map_err(|e| Error::io(&dir, e))?;
-        for entry in entries {
+        for entry in std::fs::read_dir(&dir).map_err(|e| Error::io(&dir, e))? {
             let entry = entry.map_err(|e| Error::io(&dir, e))?;
             let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
             let name = entry.file_name().to_string_lossy().to_string();
             if crate::types::is_ignored_dir(&name) {
                 continue;
             }
-            if path.join("schema.toml").is_file() {
-                let rel = path
-                    .strip_prefix(project_root)
-                    .map_err(|e| Error::Schema(e.to_string()))?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                found.push(TypeFolder::load(project_root, &rel)?);
+            visit(&path, &name)?;
+            if path.is_dir() {
+                stack.push(path);
             }
-            stack.push(path);
         }
     }
+    Ok(())
+}
+
+/// Discover every type folder below `project_root`.
+pub fn discover(project_root: &Path) -> Result<Vec<TypeFolder>> {
+    let mut found = Vec::new();
+    walk_project(project_root, |path, _| {
+        if path.is_dir() && path.join("schema.toml").is_file() {
+            let rel = path
+                .strip_prefix(project_root)
+                .map_err(|e| Error::Schema(e.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            found.push(TypeFolder::load(project_root, &rel)?);
+        }
+        Ok(())
+    })?;
     found.sort_by(|a, b| a.dir.cmp(&b.dir));
     Ok(found)
 }
 
-/// Build the `hyalo-core` schema config from the discovered type folders.
-///
-/// Each type folder's directory is bound by glob, so a document without an
-/// explicit `type:` still resolves to its folder's type.
+pub(crate) fn schema_fingerprint(root: &Path) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    for folder in discover(root)? {
+        hasher.update(folder.dir.as_bytes());
+        let path = root.join(&folder.dir).join("schema.toml");
+        let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
+        hasher.update(&bytes);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Build the `hyalo-core` schema config from discovered type folders.
 pub fn schema_config(folders: &[TypeFolder]) -> SchemaConfig {
     let mut types = std::collections::HashMap::new();
     let mut bind = Vec::new();
@@ -176,12 +159,7 @@ pub fn schema_config(folders: &[TypeFolder]) -> SchemaConfig {
         let mut type_schema = TypeSchema {
             required: folder.schema.required.clone(),
             filename_template: folder.schema.filename.clone(),
-            defaults: folder
-                .schema
-                .defaults
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            defaults: folder.schema.defaults.clone().into_iter().collect(),
             properties: std::collections::HashMap::new(),
             required_sections: folder.schema.required_sections.clone(),
         };
@@ -232,12 +210,6 @@ fn constraint_for(prop: &RawProperty) -> Option<PropertyConstraint> {
     })
 }
 
-/// Discover every type folder and build one merged `hyalo-core` schema.
-pub fn load_project_schema(project_root: &Path) -> Result<SchemaConfig> {
-    let folders = discover(project_root)?;
-    Ok(schema_config(&folders))
-}
-
 pub(crate) type PropertyFilter = hyalo_core::filter::PropertyFilter;
 
 pub(crate) fn expand_default(raw: &str) -> String {
@@ -253,41 +225,35 @@ pub(crate) fn render_filename(
     folder: &TypeFolder,
     values: &BTreeMap<String, PropertyValue>,
 ) -> Result<String> {
-    let template = folder
-        .schema
-        .filename
-        .clone()
-        .unwrap_or_else(|| "{slug}.md".to_string());
-    hyalo_core::filename_template::FilenameTemplate::parse(&template)
+    let template = folder.schema.filename.as_deref().unwrap_or("{slug}.md");
+    hyalo_core::filename_template::FilenameTemplate::parse(template)
         .map_err(|error| Error::Invalid(format!("invalid filename template: {error}")))?;
-    let title = values.get("title").map(PropertyValue::display_value);
     let slug = values
         .get("slug")
         .map(PropertyValue::display_value)
-        .filter(|slug| !slug.is_empty())
-        .or_else(|| title.as_deref().map(slugify))
-        .filter(|slug| !slug.is_empty())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            values
+                .get("title")
+                .map(|v| slugify(&v.display_value()))
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "untitled".to_string());
-    let date = expand_default("$today");
-    let n = next_sequence(root, &folder.dir, &template)?;
-    let mut rendered = template.replace("{slug}", &slug).replace("{date}", &date);
+    let n = next_sequence(root, &folder.dir, template)?;
+    let mut rendered = template
+        .replace("{slug}", &slug)
+        .replace("{date}", &expand_default("$today"));
     while let Some(start) = rendered.find("{n") {
         let Some(end) = rendered[start..].find('}') else {
             break;
         };
-        let spec = &rendered[start + 2..start + end];
-        let width = spec
+        let width = rendered[start + 2..start + end]
             .strip_prefix(":0")
-            .and_then(|width| width.parse::<usize>().ok())
+            .and_then(|w| w.parse::<usize>().ok())
             .unwrap_or(0);
-        let number = if width == 0 {
-            n.to_string()
-        } else {
-            format!("{n:0width$}")
-        };
-        rendered.replace_range(start..start + end + 1, &number);
+        rendered.replace_range(start..start + end + 1, &format!("{n:0width$}"));
     }
-    if rendered.contains('{') || rendered.contains('}') {
+    if rendered.contains(['{', '}']) {
         return Err(Error::Invalid(format!(
             "unresolved filename placeholder in `{template}`"
         )));
@@ -301,11 +267,9 @@ fn next_sequence(root: &Path, folder: &str, template: &str) -> Result<usize> {
     }
     let mut parts: Vec<&str> = template.split('/').collect();
     let file_template = parts.pop().unwrap_or(template);
-    let scan = if parts.is_empty() {
-        root.join(folder)
-    } else {
-        root.join(folder).join(parts.join("/"))
-    };
+    let scan = parts
+        .iter()
+        .fold(root.join(folder), |path, part| path.join(part));
     if !scan.exists() {
         return Ok(1);
     }
@@ -322,27 +286,28 @@ fn next_sequence(root: &Path, folder: &str, template: &str) -> Result<usize> {
 
 fn sequence_in_filename(name: &str, template: &str) -> Option<usize> {
     fn matches(pattern: &[u8], text: &[u8], number: &mut Option<usize>) -> bool {
-        if pattern.is_empty() {
+        let Some((&first, tail)) = pattern.split_first() else {
             return text.is_empty();
+        };
+        if first != b'{' {
+            return text.first() == Some(&first) && matches(tail, &text[1..], number);
         }
-        if pattern[0] != b'{' {
-            return !text.is_empty()
-                && pattern[0] == text[0]
-                && matches(&pattern[1..], &text[1..], number);
-        }
-        let Some(close) = pattern.iter().position(|byte| *byte == b'}') else {
+        let Some(close) = tail.iter().position(|byte| *byte == b'}') else {
             return false;
         };
-        let Ok(token) = std::str::from_utf8(&pattern[1..close]) else {
+        let Ok(token) = std::str::from_utf8(&tail[..close]) else {
             return false;
         };
-        let rest = &pattern[close + 1..];
+        let rest = &tail[close + 1..];
         if token == "n" || token.starts_with("n:0") {
             let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
             if digits == 0 {
                 return false;
             }
-            let Ok(parsed) = std::str::from_utf8(&text[..digits]).unwrap_or("").parse() else {
+            let Ok(parsed) = std::str::from_utf8(&text[..digits])
+                .unwrap_or("")
+                .parse()
+            else {
                 return false;
             };
             let previous = number.replace(parsed);
@@ -353,22 +318,18 @@ fn sequence_in_filename(name: &str, template: &str) -> Option<usize> {
             return false;
         }
         let (allowed, minimum): (fn(u8) -> bool, usize) = match token {
-            "slug" => (
-                |byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_',
-                1,
-            ),
-            "date" => (|byte| byte.is_ascii_digit() || byte == b'-', 4),
+            "slug" => (|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_', 1),
+            "date" => (|b| b.is_ascii_digit() || b == b'-', 4),
             _ => return false,
         };
-        let length = text.iter().take_while(|byte| allowed(**byte)).count();
+        let length = text.iter().take_while(|b| allowed(**b)).count();
         length >= minimum && matches(rest, &text[length..], number)
     }
+
     let mut number = None;
-    if matches(template.as_bytes(), name.as_bytes(), &mut number) {
-        number
-    } else {
-        None
-    }
+    matches(template.as_bytes(), name.as_bytes(), &mut number)
+        .then_some(number)
+        .flatten()
 }
 
 fn slugify(value: &str) -> String {

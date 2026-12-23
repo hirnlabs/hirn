@@ -1,31 +1,20 @@
-//! Link extraction from Markdown, for the graph tier.
-//!
-//! Delegates the syntax to `hyalo-core` (which already handles code fences,
-//! inline code, and inert zones) and normalises the targets into graph edges.
-//! The extracted shape lives here, in Tier 1, so the graph tier consumes it
-//! instead of defining a second copy.
+//! Link extraction and rewriting via `hyalo-core`.
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::projection::DocumentSnapshot;
-use crate::types::{Block, DocPath, PropertyValue};
+use crate::tier1::fence_marker;
+use crate::types::{Block, DocPath, DocumentSnapshot, PropertyValue};
 
-/// One extracted link, from the body or from a frontmatter property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedLink {
-    /// Wikilink target, or the frontmatter reference value.
     pub target: String,
-    /// `#anchor` or `^block-id` fragment, without the leading `#`.
     pub anchor: Option<String>,
-    /// `[[target|alias]]` display text.
     pub alias: Option<String>,
-    /// Edge type: `LINKS_TO` for wikilinks, `AUTHORED_BY` etc. for frontmatter.
     pub relation: String,
 }
 
-/// Extract wikilinks and frontmatter references from a document.
 pub fn extract_links(
     frontmatter: &[(String, PropertyValue)],
     blocks: &[Block],
@@ -85,28 +74,25 @@ fn collect_property_links(value: &PropertyValue, relation: &str, out: &mut Vec<E
     }
 }
 
-/// `[[Target]]` or `[[Target|alias]]` -> `Target`.
-///
-/// Only explicit `[[wikilinks]]` are extracted as links. Plain strings in
-/// frontmatter are properties, not link edges (prevents plain text like
-/// `title: Foo` from generating unintended ghost nodes).
-fn wikilink_target(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(inner) = trimmed
-        .strip_prefix("[[")
-        .and_then(|s| s.strip_suffix("]]"))
-    {
-        let target = inner.split('|').next().unwrap_or(inner);
-        let target = target.split('#').next().unwrap_or(target);
-        return Some(target.trim().to_string());
-    }
-    None
+fn split_wikilink(inner: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (target_part, alias) = inner
+        .split_once('|')
+        .map_or((inner, None), |(target, alias)| (target, Some(alias)));
+    let (target, fragment) = target_part
+        .split_once('#')
+        .map_or((target_part, None), |(target, fragment)| {
+            (target, Some(fragment))
+        });
+    (target, fragment, alias)
 }
 
-/// `[[folder/note]]` and `[[note]]` both resolve to a project-relative `.md`.
+/// Extract target from explicit `[[target#frag|alias]]` wikilinks only.
+fn wikilink_target(raw: &str) -> Option<String> {
+    let inner = raw.trim().strip_prefix("[[")?.strip_suffix("]]")?;
+    let (target, _, _) = split_wikilink(inner);
+    Some(target.trim().to_string())
+}
+
 pub(crate) fn normalize_doc_path(target: &str) -> String {
     let trimmed = target.trim().trim_matches('"');
     if trimmed.ends_with(".md") {
@@ -116,23 +102,12 @@ pub(crate) fn normalize_doc_path(target: &str) -> String {
     }
 }
 
-/// Every `[[wikilink]]` written in a document's body or frontmatter.
-pub fn document_links(snapshot: &DocumentSnapshot) -> Vec<ExtractedLink> {
-    extract_links(&snapshot.frontmatter, &snapshot.blocks)
-}
-
-/// One inbound link rewrite planned by `mv`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkRewrite {
-    /// Document containing the link.
     pub doc_path: String,
-    /// Block containing the link, when it is in the body.
     pub block_id: Option<String>,
-    /// Frontmatter property, when the link is there.
     pub property: Option<String>,
-    /// Text before replacement.
     pub before: String,
-    /// Text after replacement.
     pub after: String,
 }
 
@@ -147,42 +122,40 @@ pub(crate) fn rewrite_snapshot(
     let mut rewritten = snapshot.clone();
     let mut changes = Vec::new();
     let mut warnings = Vec::new();
-    {
-        let mut context = LinkRewriteContext {
-            from,
-            to,
-            linker,
-            stem_counts,
-            warnings: &mut warnings,
-        };
-        for block in &mut rewritten.blocks {
-            let before = block.text.clone();
-            let after = context.text(&before);
-            if before != after {
-                changes.push(LinkRewrite {
-                    doc_path: linker.to_string(),
-                    block_id: Some(block.id.to_string()),
-                    property: None,
-                    before,
-                    after: after.clone(),
-                });
-                block.text = after;
-            }
+    let mut context = LinkRewriteContext {
+        from,
+        to,
+        linker,
+        stem_counts,
+        warnings: &mut warnings,
+    };
+    for block in &mut rewritten.blocks {
+        let before = block.text.clone();
+        let after = context.text(&before);
+        if before != after {
+            changes.push(LinkRewrite {
+                doc_path: linker.to_string(),
+                block_id: Some(block.id.to_string()),
+                property: None,
+                before,
+                after: after.clone(),
+            });
+            block.text = after;
         }
-        for (key, value) in &mut rewritten.frontmatter {
-            let before = value.display_value();
-            let after_value = context.value(value);
-            let after = after_value.display_value();
-            if before != after {
-                changes.push(LinkRewrite {
-                    doc_path: linker.to_string(),
-                    block_id: None,
-                    property: Some(key.clone()),
-                    before,
-                    after,
-                });
-                *value = after_value;
-            }
+    }
+    for (key, value) in &mut rewritten.frontmatter {
+        let before = value.display_value();
+        let after_value = context.value(value);
+        let after = after_value.display_value();
+        if before != after {
+            changes.push(LinkRewrite {
+                doc_path: linker.to_string(),
+                block_id: None,
+                property: Some(key.clone()),
+                before,
+                after,
+            });
+            *value = after_value;
         }
     }
     (rewritten, changes, warnings)
@@ -225,14 +198,7 @@ impl LinkRewriteContext<'_> {
                 return out;
             };
             let inner = &after[..end];
-            let (target_part, alias) = inner
-                .split_once('|')
-                .map_or((inner, None), |(target, alias)| (target, Some(alias)));
-            let (target, fragment) = target_part
-                .split_once('#')
-                .map_or((target_part, None), |(target, fragment)| {
-                    (target, Some(fragment))
-                });
+            let (target, fragment, alias) = split_wikilink(inner);
             if self.target_matches(target) {
                 let new_target = rewrite_link_target(target, self.to, self.linker, true);
                 out.push_str("[[");
@@ -332,20 +298,15 @@ fn rewrite_outside_code(text: &str, mut f: impl FnMut(&str) -> String) -> String
     let mut out = String::with_capacity(text.len());
     let mut fence: Option<&str> = None;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
         if let Some(marker) = fence {
             out.push_str(line);
-            if trimmed.starts_with(marker) {
+            if line.trim_start().starts_with(marker) {
                 fence = None;
             }
             continue;
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = Some(if trimmed.starts_with("```") {
-                "```"
-            } else {
-                "~~~"
-            });
+        if let Some(marker) = fence_marker(line) {
+            fence = Some(marker);
             out.push_str(line);
             continue;
         }
@@ -393,7 +354,7 @@ fn normalize_link_target(target: &str, linker: &DocPath) -> String {
     } else {
         target.to_string()
     };
-    DocPath::new(normalize_doc_path(DocPath::new(raw).as_str())).to_string()
+    normalize_doc_path(DocPath::new(raw).as_str())
 }
 
 fn rewrite_link_target(original: &str, to: &DocPath, linker: &DocPath, strip_md: bool) -> String {
@@ -438,8 +399,7 @@ fn relative_target(to: &DocPath, linker: &DocPath) -> String {
 #[cfg(test)]
 mod tests {
     use super::rewrite_snapshot;
-    use crate::projection::DocumentSnapshot;
-    use crate::types::{Block, BlockId, BlockKind, DocPath};
+    use crate::types::{Block, BlockId, BlockKind, DocPath, DocumentSnapshot};
     use std::collections::HashMap;
 
     #[test]

@@ -1,88 +1,68 @@
-//! JSON-RPC 2.0 surface. Transport-agnostic: no Tauri, no channels.
-//!
-//! Methods mirror the settled surface (HIR-81 resolution):
-//! `data.doc.load`, `data.doc.moveBlock`, `data.doc.rename`,
-//! `data.doc.delete`, `data.doc.changeType`, `data.query`, `data.mutate`,
-//! `data.subscribe` / `data.unsubscribe`.
+//! Transport-agnostic JSON-RPC 2.0 surface.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::backend::DataBackend;
 use crate::error::{Error, Result};
-use crate::types::{BlockKind, DocPath, NodeHandle, PropertyValue, SubscriptionId, TypeName};
+use crate::types::{BlockKind, DocPath, NodeHandle, PropertyValue, TypeName};
+use crate::vector::VectorIndex;
 
-/// JSON-RPC version marker.
 pub const JSONRPC_VERSION: &str = "2.0";
 
-/// One request envelope.
+const METHOD_TABLE: &[(&str, &str, bool)] = &[
+    ("load", "data.doc.load", false),
+    ("moveBlock", "data.doc.moveBlock", true),
+    ("swap", "data.doc.swapBlocks", true),
+    ("rename", "data.doc.rename", true),
+    ("deleteDoc", "data.doc.delete", true),
+    ("changeType", "data.doc.changeType", true),
+    ("query", "data.query", false),
+    ("mutate", "data.mutate", true),
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
-    /// Protocol version; must be `"2.0"`.
     pub jsonrpc: String,
-    /// Request id echoed in the response; `None` for a notification.
     #[serde(default)]
     pub id: Option<Value>,
-    /// Method name, e.g. `data.doc.load`.
     pub method: String,
-    /// Method parameters; `Value::Null` when omitted.
     #[serde(default)]
     pub params: Value,
 }
 
-/// One response envelope: exactly one of `result` or `error` is set.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
-    /// Protocol version, always `"2.0"`.
     pub jsonrpc: String,
-    /// Id copied from the request.
     pub id: Option<Value>,
-    /// The method result, when the call succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
-    /// The error object, when the call failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
 }
 
-/// A JSON-RPC error object.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcError {
-    /// JSON-RPC error code, see [`codes`].
     pub code: i64,
-    /// Human-readable message.
     pub message: String,
-    /// Optional structured detail.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
 }
 
-/// The error codes this surface uses.
 pub mod codes {
-    /// The request was not valid JSON.
     pub const PARSE_ERROR: i64 = -32700;
-    /// Valid JSON, but not a valid request envelope.
     pub const INVALID_REQUEST: i64 = -32600;
-    /// Unknown method or mutation name.
     pub const METHOD_NOT_FOUND: i64 = -32601;
-    /// Unknown document, bad handle, or bad parameter.
     pub const INVALID_PARAMS: i64 = -32602;
-    /// Any other backend failure.
     pub const INTERNAL_ERROR: i64 = -32603;
 }
 
-/// A document changed, for re-emission to subscribers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeNotification {
-    /// Document the mutation touched.
     pub doc_path: DocPath,
-    /// Handles touched by the mutation.
     pub handles: Vec<NodeHandle>,
-    /// The mutation that caused it: `set`, `delete` or `append`.
     pub operation: String,
 }
 
@@ -91,16 +71,14 @@ struct Subscription {
     doc: Option<DocPath>,
 }
 
-/// The RPC handler over one [`DataBackend`].
 pub struct RpcServer {
     backend: Arc<Mutex<DataBackend>>,
-    subscriptions: Arc<Mutex<HashMap<SubscriptionId, Subscription>>>,
+    subscriptions: Arc<Mutex<HashMap<String, Subscription>>>,
     pending: Arc<Mutex<Vec<Value>>>,
     next_subscription: AtomicU64,
 }
 
 impl RpcServer {
-    /// Wrap a backend.
     pub fn new(backend: DataBackend) -> Self {
         Self {
             backend: Arc::new(Mutex::new(backend)),
@@ -110,10 +88,6 @@ impl RpcServer {
         }
     }
 
-    /// Take the notifications enqueued by completed mutations.
-    ///
-    /// A transport calls this after [`RpcServer::handle`] returns and writes
-    /// the messages to its outgoing stream.
     pub fn drain_notifications(&self) -> Vec<Value> {
         self.pending
             .lock()
@@ -121,7 +95,6 @@ impl RpcServer {
             .unwrap_or_default()
     }
 
-    /// Handle one request and return the response envelope.
     pub fn handle(&self, request: &Request) -> Response {
         if request.jsonrpc != JSONRPC_VERSION {
             return Response::error(
@@ -151,7 +124,6 @@ impl RpcServer {
         }
     }
 
-    /// Handle a raw JSON string, as a transport would receive it.
     pub fn handle_json(&self, raw: &str) -> String {
         let request: Request = match serde_json::from_str(raw) {
             Ok(request) => request,
@@ -201,26 +173,38 @@ impl RpcServer {
         }))
     }
 
+    fn with_mutation<T>(
+        &self,
+        doc: &DocPath,
+        op: &str,
+        method: &str,
+        f: impl FnOnce(&mut DataBackend) -> Result<T>,
+    ) -> Result<(T, Vec<Value>)> {
+        let out = {
+            let mut backend = self.lock()?;
+            f(&mut backend)?
+        };
+        let notifications = self.emit_change(&NodeHandle::document(doc.clone()), op, method);
+        Ok((out, notifications))
+    }
+
     fn doc_move_block(&self, params: &Value) -> Result<Value> {
         let doc = doc_param(params)?;
         let from = usize_param(params, "from")?;
         let to = usize_param(params, "to")?;
-        {
-            let mut backend = self.lock()?;
+        self.with_mutation(&doc, "moveBlock", "data.doc.moveBlock", |backend| {
             backend.load(&doc)?;
             backend.open_doc(&doc)?.move_block(from, to)?;
-            backend.flush(&doc)?;
-        }
-        self.emit_change(&NodeHandle::document(doc.clone()), "moveBlock", "data.doc.moveBlock");
+            backend.flush(&doc)
+        })?;
         Ok(json!({ "doc_path": doc.as_str(), "from": from, "to": to }))
     }
 
     fn doc_swap_blocks(&self, params: &Value) -> Result<Value> {
         let doc = doc_param(params)?;
-        let a = usize_param(params, "a").or_else(|_| usize_param(params, "from"))?;
-        let b = usize_param(params, "b").or_else(|_| usize_param(params, "to"))?;
-        {
-            let mut backend = self.lock()?;
+        let a = usize_param(params, "a")?;
+        let b = usize_param(params, "b")?;
+        self.with_mutation(&doc, "swap", "data.doc.swapBlocks", |backend| {
             backend.load(&doc)?;
             let document = backend.open_doc(&doc)?;
             let len = document.blocks().len();
@@ -236,19 +220,15 @@ impl RpcServer {
                     document.move_block(lo + 1, hi)?;
                 }
             }
-            backend.flush(&doc)?;
-        }
-        self.emit_change(&NodeHandle::document(doc.clone()), "swap", "data.doc.swapBlocks");
+            backend.flush(&doc)
+        })?;
         Ok(json!({ "doc_path": doc.as_str(), "a": a, "b": b }))
     }
 
     fn doc_rename(&self, params: &Value) -> Result<Value> {
         let doc = doc_param(params)?;
         let new_path = DocPath::new(str_param(params, "to")?);
-        {
-            let mut backend = self.lock()?;
-            backend.rename(&doc, &new_path)?;
-        }
+        self.lock()?.rename(&doc, &new_path)?;
         self.emit_move_change(&doc, &new_path, "rename", "data.doc.rename");
         Ok(json!({
             "doc_path": new_path.as_str(),
@@ -258,11 +238,9 @@ impl RpcServer {
 
     fn doc_delete(&self, params: &Value) -> Result<Value> {
         let doc = doc_param(params)?;
-        {
-            let mut backend = self.lock()?;
-            backend.delete(&doc)?;
-        }
-        self.emit_change(&NodeHandle::document(doc.clone()), "deleteDoc", "data.doc.delete");
+        self.with_mutation(&doc, "deleteDoc", "data.doc.delete", |backend| {
+            backend.delete(&doc)
+        })?;
         Ok(json!({ "deleted": doc.as_str() }))
     }
 
@@ -290,11 +268,7 @@ impl RpcServer {
         if let Some(sql) = params.get("sql").and_then(Value::as_str) {
             return Ok(json!({ "rows": attach_handles(backend.query_sql(sql)?) }));
         }
-        if let Some(cypher) = params
-            .get("graph")
-            .and_then(Value::as_str)
-            .or_else(|| params.get("cypher").and_then(Value::as_str))
-        {
+        if let Some(cypher) = params.get("graph").and_then(Value::as_str) {
             return Ok(json!({ "rows": attach_handles(backend.query_graph(cypher)?) }));
         }
         if let Some(text) = params.get("text").and_then(Value::as_str) {
@@ -305,14 +279,17 @@ impl RpcServer {
                 let query: Vec<f32> = arr
                     .iter()
                     .map(|v| {
-                        v.as_f64()
-                            .map(|n| n as f32)
-                            .ok_or_else(|| Error::Invalid("`vector` array must contain numbers".into()))
+                        v.as_f64().map(|n| n as f32).ok_or_else(|| {
+                            Error::Invalid("`vector` array must contain numbers".into())
+                        })
                     })
                     .collect::<Result<Vec<_>>>()?;
                 backend.query_vectors(&query, limit)?
             } else if let Some(text) = vector.as_str() {
-                backend.query_vectors_text(text, limit)?
+                let index = backend.cached_vector_index()?;
+                drop(backend);
+                let query = index.embed(text)?;
+                index.search(&query, limit)?
             } else {
                 return Err(Error::Invalid(
                     "`vector` must be a query string or float array".into(),
@@ -344,51 +321,7 @@ impl RpcServer {
             let mut backend = self.lock()?;
             backend.load(&handle.doc_path)?;
             let document = backend.open_doc(&handle.doc_path)?;
-
-            let frontmatter_only = match operation {
-                "set" => {
-                    let value =
-                        PropertyValue::from_json(params.get("value").unwrap_or(&Value::Null));
-                    if let Some(key) = &handle.property_key {
-                        document.set_property(key, &value)?;
-                        true
-                    } else if let Some(block_id) = &handle.block_id {
-                        let text = match &value {
-                            PropertyValue::String(text) => text.clone(),
-                            other => other.to_sql().to_string(),
-                        };
-                        document.set_block_text(block_id, &text)?;
-                        false
-                    } else {
-                        return Err(Error::Invalid(
-                            "`set` needs a property_key or a block_id on the handle".into(),
-                        ));
-                    }
-                }
-                "delete" => {
-                    if let Some(key) = &handle.property_key {
-                        document.delete_property(key)?;
-                        true
-                    } else if let Some(block_id) = &handle.block_id {
-                        document.delete_block(block_id)?;
-                        false
-                    } else {
-                        return Err(Error::Invalid(
-                            "`delete` needs a property_key or a block_id on the handle".into(),
-                        ));
-                    }
-                }
-                "append" => {
-                    let text = str_param(params, "text")?;
-                    document.append_block(BlockKind::Paragraph, text)?;
-                    false
-                }
-                other => {
-                    return Err(Error::Invalid(format!(
-                        "unknown mutation `{other}`: use set, delete or append"
-                    )));
-                }
-            };
+            let frontmatter_only = apply_handle_mutation(document, &handle, operation, params)?;
             if frontmatter_only {
                 backend.flush_frontmatter(&handle.doc_path)?;
             } else {
@@ -415,25 +348,16 @@ impl RpcServer {
                     .collect()
             })
             .unwrap_or_else(|| {
-                vec![
-                    "data.doc.load".to_string(),
-                    "data.doc.moveBlock".to_string(),
-                    "data.doc.swapBlocks".to_string(),
-                    "data.doc.rename".to_string(),
-                    "data.doc.delete".to_string(),
-                    "data.doc.changeType".to_string(),
-                    "data.query".to_string(),
-                    "data.mutate".to_string(),
-                ]
+                METHOD_TABLE
+                    .iter()
+                    .map(|(_, method, _)| (*method).to_string())
+                    .collect()
             });
-        let doc = params
-            .get("doc")
-            .and_then(Value::as_str)
-            .map(DocPath::new);
-        let id = SubscriptionId::new(format!(
+        let doc = params.get("doc").and_then(Value::as_str).map(DocPath::new);
+        let id = format!(
             "sub-{}",
             self.next_subscription.fetch_add(1, Ordering::Relaxed)
-        ));
+        );
         if let Ok(mut subscriptions) = self.subscriptions.lock() {
             subscriptions.insert(id.clone(), Subscription { methods, doc });
         }
@@ -441,19 +365,19 @@ impl RpcServer {
     }
 
     fn unsubscribe(&self, params: &Value) -> Result<Value> {
-        let id = SubscriptionId::new(str_param(params, "subscription")?);
+        let id = str_param(params, "subscription")?;
         let removed = self
             .subscriptions
             .lock()
-            .map(|mut subscriptions| subscriptions.remove(&id).is_some())
+            .map(|mut subscriptions| subscriptions.remove(id).is_some())
             .unwrap_or(false);
         Ok(json!({ "subscription": id, "removed": removed }))
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, DataBackend>> {
+    fn lock(&self) -> Result<MutexGuard<'_, DataBackend>> {
         self.backend
             .lock()
-            .map_err(|_| Error::Invalid("backend lock poisoned".into()))
+            .map_err(|_| Error::Internal("backend lock poisoned".into()))
     }
 
     fn emit_change(&self, handle: &NodeHandle, op: &str, method: &str) -> Vec<Value> {
@@ -480,12 +404,6 @@ impl RpcServer {
         notifications
     }
 
-    /// Notifications for the subscriptions a mutation affects.
-    ///
-    /// Every matching subscription is re-emitted once per mutation, with the
-    /// handles the mutation touched, so a client can re-run its query. The
-    /// messages are JSON-RPC notifications (no `id`): a transport writes them
-    /// to the same stream it answers requests on.
     pub fn notifications(&self, change: &ChangeNotification) -> Vec<Value> {
         self.notifications_for_method(change, operation_method(&change.operation))
     }
@@ -516,13 +434,60 @@ impl RpcServer {
             .collect()
     }
 
-    /// The change a mutation on `handle` produced.
     pub fn change_for(handle: &NodeHandle, operation: &str) -> ChangeNotification {
         ChangeNotification {
             doc_path: handle.doc_path.clone(),
             handles: vec![handle.clone()],
             operation: operation.to_string(),
         }
+    }
+}
+
+fn apply_handle_mutation(
+    document: &crate::tier2::LoroDocument,
+    handle: &NodeHandle,
+    operation: &str,
+    params: &Value,
+) -> Result<bool> {
+    match operation {
+        "set" => {
+            let value = PropertyValue::from_json(params.get("value").unwrap_or(&Value::Null));
+            if let Some(key) = &handle.property_key {
+                document.set_property(key, &value)?;
+                Ok(true)
+            } else if let Some(block_id) = &handle.block_id {
+                let text = match &value {
+                    PropertyValue::String(text) => text.clone(),
+                    other => other.to_sql().to_string(),
+                };
+                document.set_block_text(block_id, &text)?;
+                Ok(false)
+            } else {
+                Err(Error::Invalid(
+                    "`set` needs a property_key or a block_id on the handle".into(),
+                ))
+            }
+        }
+        "delete" => {
+            if let Some(key) = &handle.property_key {
+                document.delete_property(key)?;
+                Ok(true)
+            } else if let Some(block_id) = &handle.block_id {
+                document.delete_block(block_id)?;
+                Ok(false)
+            } else {
+                Err(Error::Invalid(
+                    "`delete` needs a property_key or a block_id on the handle".into(),
+                ))
+            }
+        }
+        "append" => {
+            document.append_block(BlockKind::Paragraph, str_param(params, "text")?)?;
+            Ok(false)
+        }
+        other => Err(Error::Invalid(format!(
+            "unknown mutation `{other}`: use set, delete or append"
+        ))),
     }
 }
 
@@ -562,36 +527,22 @@ impl Response {
             error: Some(RpcError {
                 code,
                 message: message.to_string(),
-                data: None,
             }),
         }
     }
 }
 
-/// The RPC method a change operation came through.
 fn operation_method(operation: &str) -> &'static str {
-    match operation {
-        "load" => "data.doc.load",
-        "query" => "data.query",
-        "moveBlock" => "data.doc.moveBlock",
-        "swap" => "data.doc.swapBlocks",
-        "rename" => "data.doc.rename",
-        "deleteDoc" => "data.doc.delete",
-        "changeType" => "data.doc.changeType",
-        _ => "data.mutate",
-    }
+    METHOD_TABLE
+        .iter()
+        .find(|(op, _, _)| *op == operation)
+        .map_or("data.mutate", |(_, method, _)| *method)
 }
 
 fn is_mutation_method(method: &str) -> bool {
-    matches!(
-        method,
-        "data.mutate"
-            | "data.doc.moveBlock"
-            | "data.doc.swapBlocks"
-            | "data.doc.rename"
-            | "data.doc.delete"
-            | "data.doc.changeType"
-    )
+    METHOD_TABLE
+        .iter()
+        .any(|(_, name, is_mut)| *name == method && *is_mut)
 }
 
 fn doc_param(params: &Value) -> Result<DocPath> {
@@ -618,7 +569,7 @@ mod tests {
     use super::{Request, RpcServer};
     use crate::backend::DataBackend;
     use crate::tier3::sqlite;
-    use crate::types::DocPath;
+    use crate::types::{DocPath, NodeHandle};
     use crate::vector::EMBEDDING_DIM;
     use serde_json::{Value, json};
 
@@ -646,7 +597,6 @@ mod tests {
     fn swap_blocks_vector_query_row_handles_and_doc_subscriptions() {
         let (_dir, server) = setup();
 
-        // Swap blocks 0 and 2, and verify notification is scoped to doc.
         call(
             &server,
             "data.subscribe",
@@ -670,7 +620,6 @@ mod tests {
         assert_eq!(blocks[0]["text"], "Third.");
         assert_eq!(blocks[2]["text"], "First.");
 
-        // SQL and graph rows include NodeHandles when doc_path/path is selected.
         let sql_rows = call(
             &server,
             "data.query",
@@ -692,7 +641,6 @@ mod tests {
             "title"
         );
 
-        // Renaming notifies subscribers watching the old path too.
         call(
             &server,
             "data.subscribe",
@@ -711,16 +659,15 @@ mod tests {
         );
         server.drain_notifications();
 
-        // Vector query accepts raw float arrays directly.
         {
             let backend = server.backend.lock().unwrap();
             let mut vec = vec![0.0f32; EMBEDDING_DIM];
             vec[0] = 1.0;
-            sqlite::upsert_vector(
+            sqlite::replace_document_vectors(
                 backend.index(),
                 &DocPath::new("notes/a.md"),
-                blocks[0]["id"].as_str().unwrap(),
-                &vec,
+                &[(blocks[0]["id"].as_str().unwrap(), vec, "test".into())],
+                &[],
             )
             .unwrap();
         }
@@ -732,7 +679,6 @@ mod tests {
             "notes/a.md"
         );
 
-        // `data.query` subscribers receive notifications on mutations, and `deleteDoc` routes cleanly.
         call(&server, "data.subscribe", json!({ "methods": ["data.query"] }));
         let mut_resp = call(
             &server,
@@ -752,10 +698,9 @@ mod tests {
             json!({ "methods": ["data.doc.delete"], "doc": "notes/a.md" }),
         );
         let del_notes = server.notifications(&RpcServer::change_for(
-            &crate::types::NodeHandle::document(DocPath::new("notes/a.md")),
+            &NodeHandle::document(DocPath::new("notes/a.md")),
             "deleteDoc",
         ));
-        // Both the `data.query` subscription and the `data.doc.delete` subscription match `deleteDoc`.
         assert_eq!(del_notes.len(), 2);
     }
 }
