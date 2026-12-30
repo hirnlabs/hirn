@@ -1,12 +1,13 @@
-name: Release Hirn Agent
+name: Release Hirn CLI
 
 on:
   push:
     branches:
       - main
     paths:
-      - 'agent/**'
+      - 'cli/**'
       - 'data/**'
+      - 'sync/**'
       - '.github/workflows/agent-release.yml'
     tags:
       - 'v*'
@@ -14,8 +15,9 @@ on:
     branches:
       - main
     paths:
-      - 'agent/**'
+      - 'cli/**'
       - 'data/**'
+      - 'sync/**'
       - '.github/workflows/agent-release.yml'
 
 permissions:
@@ -69,10 +71,10 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: agent
+          workspaces: cli
 
       - name: Build binary
-        working-directory: agent
+        working-directory: cli
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Prepare packaging variables
@@ -89,7 +91,7 @@ jobs:
       - name: Package asset (Unix)
         if: matrix.os != 'windows-latest'
         run: |
-          cd agent/target/${{ matrix.target }}/release
+          cd cli/target/${{ matrix.target }}/release
           tar -czf ../../../../hirn-${{ env.TAG_NAME }}-${{ matrix.target }}.tar.gz ${{ matrix.artifact_name }}
           cd ../../../..
 
@@ -97,7 +99,7 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          Compress-Archive -Path "agent/target/${{ matrix.target }}/release/${{ matrix.artifact_name }}" -DestinationPath "hirn-${{ env.TAG_NAME }}-${{ matrix.target }}.zip" -Force
+          Compress-Archive -Path "cli/target/${{ matrix.target }}/release/${{ matrix.artifact_name }}" -DestinationPath "hirn-${{ env.TAG_NAME }}-${{ matrix.target }}.zip" -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
