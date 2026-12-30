@@ -42,6 +42,7 @@ $script = [scriptblock]::Create((irm https://raw.githubusercontent.com/hirnlabs/
 
 - **ACP Integration**: Native Rust bindings and client/server protocol implementation.
 - **Bundled Agent**: Integrates the Goose CLI directly within the binary for internal task execution.
+- **Project Data CLI**: Hosts `hirn data`, the thin CLI over the `hirn-data` library crate for querying, linting, and editing Hirn projects.
 - **Relay Server**: Includes a WebRTC ACP relay server for remote/distributed agent execution.
 - **Self-Contained Configs**: Keeps all agent configurations, states, version/help caches, and temporary files within `~/.hirn`.
 
@@ -57,6 +58,8 @@ Hirn Agent CLI and WebRTC ACP Relay Server
 Usage: hirn [COMMAND] [OPTIONS]
 
 Hirn Agent Commands:
+  data                           Query and edit a Hirn project
+                                 (Run 'hirn data --help' for options)
   relay                          Start the WebRTC ACP relay server
                                  (Run 'hirn relay --help' for options)
 

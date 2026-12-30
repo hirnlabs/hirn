@@ -1,0 +1,18 @@
+[
+  {
+    "doc_path": "notes/01-first.md",
+    "title": "First Note",
+    "type_name": "notes",
+    "block_id": null,
+    "text": null,
+    "score": null
+  },
+  {
+    "doc_path": "notes/02-second.md",
+    "title": "Second Note",
+    "type_name": "notes",
+    "block_id": null,
+    "text": null,
+    "score": null
+  }
+]

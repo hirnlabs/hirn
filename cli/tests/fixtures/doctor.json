@@ -1,0 +1,21 @@
+{
+  "healthy": true,
+  "freshness": {
+    "fresh": true,
+    "new_files": [],
+    "changed_files": [],
+    "missing_files": [],
+    "orphaned_documents": [],
+    "schema_changed": false
+  },
+  "vectors": 0,
+  "embeddable_blocks": 8,
+  "embedding_model": null,
+  "embedding_dim": null,
+  "orphaned_crdt_docs": [],
+  "orphaned_deltas": [],
+  "issues": [],
+  "warnings": [
+    "embeddings not configured (FTS5, SQL, and graph are active)"
+  ]
+}

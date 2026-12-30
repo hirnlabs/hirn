@@ -41,7 +41,7 @@ fn main() {
         println!("cargo:warning=Downloading Goose archive from {}...", url);
         
         let download_status = Command::new("curl")
-            .args(&["-L", "-o", archive_path.to_str().unwrap(), &url])
+            .args(["-L", "-o", archive_path.to_str().unwrap(), &url])
             .status()
             .expect("failed to execute curl to download goose binary");
             
@@ -59,14 +59,14 @@ fn get_latest_tag(target_os: &str) -> String {
 
     let output_result = if target_os == "windows" {
         Command::new("powershell")
-            .args(&[
+            .args([
                 "-Command",
                 "(Invoke-RestMethod -Uri 'https://api.github.com/repos/aaif-goose/goose/releases/latest').tag_name",
             ])
             .output()
     } else {
         Command::new("sh")
-            .args(&[
+            .args([
                 "-c",
                 "curl -s https://api.github.com/repos/aaif-goose/goose/releases/latest | grep -m1 '\"tag_name\":' | cut -d'\"' -f4",
             ])

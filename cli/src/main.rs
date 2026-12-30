@@ -1,33 +1,18 @@
-use clap::Parser;
 use std::env;
 use std::fs;
 use std::process::{self, Command};
 
-mod rebrand;
+mod data_cli;
 mod extract;
+mod host_cli;
+mod host_display;
+mod host_tui;
+mod rebrand;
 mod wrapper;
 
-use rebrand::rebrand_text;
 use extract::ensure_goose_extracted;
+use rebrand::rebrand_text;
 use wrapper::run_goose_wrapper_with_args;
-
-#[derive(Parser, Debug)]
-#[command(name = "hirn")]
-#[command(about = "Hirn Agent CLI and WebRTC ACP Relay Server", version = "0.1.0")]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(clap::Subcommand, Debug)]
-enum Commands {
-    /// Start the WebRTC ACP relay server
-    Relay {
-        /// Port to run the WebRTC ACP relay server on
-        #[arg(short, long, default_value_t = 8080)]
-        port: u16,
-    },
-}
 
 struct HirnPaths {
     config_dir: std::path::PathBuf,
@@ -42,31 +27,34 @@ fn get_hirn_paths() -> Result<HirnPaths, &'static str> {
     })
 }
 
-fn main() {
+fn main() -> process::ExitCode {
     let args: Vec<String> = env::args().collect();
 
-    // Intercept relay subcommand
-    if args.len() > 1 && args[1] == "relay" {
-        let cli = Cli::parse();
-        match cli.command {
-            Commands::Relay { port } => {
-                println!("Starting Hirn WebRTC ACP Relay Server on port {}...", port);
-                // The actual server execution logic will be implemented in later tickets.
-                // For now, we block or simulate the relay process.
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(60));
-                }
+    // Intercept Hirn-native subcommands before help, version, and Goose extraction.
+    if args.len() > 1 {
+        match args[1].as_str() {
+            "data" => {
+                return data_cli::run_from(
+                    std::iter::once("hirn data".to_string()).chain(args.into_iter().skip(2)),
+                );
             }
+            "start" => {
+                return host_cli::run_start_from(
+                    std::iter::once("hirn start".to_string()).chain(args.into_iter().skip(2)),
+                );
+            }
+            "sync" => {
+                return host_cli::run_sync_from(
+                    std::iter::once("hirn sync".to_string()).chain(args.into_iter().skip(2)),
+                );
+            }
+            _ => {}
         }
-    } else if args.len() > 1 && (args[1] == "-h" || args[1] == "--help") {
+    }
+
+    if args.len() > 1 && (args[1] == "-h" || args[1] == "--help") {
         // Print Agent help header
-        println!("Hirn Agent CLI and WebRTC ACP Relay Server\n");
-        println!("Usage: hirn [COMMAND] [OPTIONS]\n");
-        println!("Hirn Agent Commands:");
-        println!("  relay                          Start the WebRTC ACP relay server");
-        println!("                                 (Run 'hirn relay --help' for options)\n");
-        println!("Hirn CLI Options & Usage (forwarded to Goose):");
-        println!("--------------------------------------------------------------------------------");
+        print!("{}", agent_help_header());
 
         let paths = match get_hirn_paths() {
             Ok(p) => p,
@@ -77,11 +65,11 @@ fn main() {
         };
         let help_cache_path = paths.bin_dir.join(".help_cache");
 
-        if help_cache_path.exists() {
-            if let Ok(cached_help) = fs::read_to_string(&help_cache_path) {
-                print!("{}", cached_help);
-                return;
-            }
+        if help_cache_path.exists()
+            && let Ok(cached_help) = fs::read_to_string(&help_cache_path)
+        {
+            print!("{}", cached_help);
+            return process::ExitCode::SUCCESS;
         }
 
         // Dynamically get help from the extracted goose binary
@@ -114,13 +102,13 @@ fn main() {
         };
         let version_cache_path = paths.bin_dir.join(".version_cache");
 
-        if version_cache_path.exists() {
-            if let Ok(cached_ver) = fs::read_to_string(&version_cache_path) {
-                print!("{}", cached_ver);
-                return;
-            }
+        if version_cache_path.exists()
+            && let Ok(cached_ver) = fs::read_to_string(&version_cache_path)
+        {
+            print!("{}", cached_ver);
+            return process::ExitCode::SUCCESS;
         }
-        
+
         // Dynamically get version from the extracted goose binary
         if let Ok(goose_path) = ensure_goose_extracted() {
             let output = Command::new(&goose_path)
@@ -146,6 +134,25 @@ fn main() {
             process::exit(1);
         }
     }
+
+    process::ExitCode::SUCCESS
+}
+
+fn agent_help_header() -> String {
+    concat!(
+        "Hirn Agent CLI\n\n",
+        "Usage: hirn [COMMAND] [OPTIONS]\n\n",
+        "Hirn Agent Commands:\n",
+        "  start                          Run the foreground Host Runtime (sync + Local IPC)\n",
+        "                                 (Run 'hirn start --help' for options)\n",
+        "  sync                           Pair, inspect, and manage trusted Devices\n",
+        "                                 (Run 'hirn sync --help' for options)\n",
+        "  data                           Query and edit a Hirn project\n",
+        "                                 (Run 'hirn data --help' for options)\n\n",
+        "Hirn CLI Options & Usage (forwarded to Goose):\n",
+        "--------------------------------------------------------------------------------\n",
+    )
+    .to_string()
 }
 
 #[cfg(test)]
@@ -167,9 +174,12 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_parse_relay() {
-        let args = vec!["hirn", "relay"];
-        let cli = Cli::try_parse_from(args).unwrap();
-        assert!(matches!(cli.command, Commands::Relay { port: 8080 }));
+    fn test_help_header_lists_start_sync_data_without_relay() {
+        let header = agent_help_header();
+        assert!(header.contains("start"), "{header}");
+        assert!(header.contains("sync"), "{header}");
+        assert!(header.contains("data"), "{header}");
+        assert!(!header.contains("relay"), "{header}");
+        assert!(!header.contains("WebRTC"), "{header}");
     }
 }
