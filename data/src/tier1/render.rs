@@ -29,7 +29,7 @@ pub fn render_document(snapshot: &DocumentSnapshot, linked_blocks: &[&str]) -> R
         }
         out.push_str(&render_block(block));
         out.push('\n');
-        if linked_blocks.contains(&block.id.as_str()) {
+        if linked_blocks.contains(&block.id.as_str()) || block.is_anchored() {
             out.push_str(&format!("\n{}\n", block.anchor()));
         }
     }
@@ -42,6 +42,7 @@ fn render_block(block: &Block) -> String {
             let checked = block.task_checked().unwrap_or(false);
             let wanted = if checked { "[x]" } else { "[ ]" };
             let trimmed = block.text.trim_start();
+            let indent = &block.text[..block.text.len() - trimmed.len()];
             if let Some(marker) = trimmed.get(..2)
                 && matches!(marker, "- " | "* " | "+ ")
                 && matches!(
@@ -50,9 +51,9 @@ fn render_block(block: &Block) -> String {
                 )
             {
                 let after = trimmed.get(6..).unwrap_or_default();
-                return format!("{marker}{wanted} {after}");
+                return format!("{indent}{marker}{wanted} {after}");
             }
-            format!("- {wanted} {}", block.text)
+            format!("{indent}- {wanted} {trimmed}")
         }
         _ => block.text.clone(),
     }
@@ -81,4 +82,57 @@ fn compact_sequences(yaml: &str) -> String {
         }
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_document;
+    use crate::tier1::parse_document;
+    use crate::types::{Block, BlockId, BlockKind, DocumentSnapshot, PropertyValue};
+
+    #[test]
+    fn renders_anchored_blocks_without_linked_blocks() {
+        let md = "Keep this anchor.\n<!-- ^keep1 -->\n\nPlain block.\n";
+        let snapshot = parse_document(md).unwrap();
+        let rendered = render_document(&snapshot, &[]).unwrap();
+        assert!(rendered.contains("<!-- ^keep1 -->"), "{rendered}");
+        assert_eq!(rendered.matches("<!-- ^").count(), 1, "{rendered}");
+    }
+
+    #[test]
+    fn indented_tasks_preserve_leading_indentation() {
+        let mut block = Block::new(BlockId::new("t1"), BlockKind::Task, "  - [ ] nested");
+        block
+            .meta
+            .insert("checked".into(), serde_json::Value::Bool(false));
+        let unchecked = DocumentSnapshot {
+            frontmatter: vec![],
+            blocks: vec![block.clone()],
+        };
+        assert_eq!(render_document(&unchecked, &[]).unwrap(), "  - [ ] nested\n");
+
+        block
+            .meta
+            .insert("checked".into(), serde_json::Value::Bool(true));
+        let checked = DocumentSnapshot {
+            frontmatter: vec![],
+            blocks: vec![block],
+        };
+        assert_eq!(render_document(&checked, &[]).unwrap(), "  - [x] nested\n");
+    }
+
+    #[test]
+    fn renders_integral_numbers_without_decimal_and_preserves_floats() {
+        let snapshot = DocumentSnapshot {
+            frontmatter: vec![
+                ("priority".into(), PropertyValue::Number(3.0)),
+                ("score".into(), PropertyValue::Number(3.5)),
+            ],
+            blocks: vec![],
+        };
+        let rendered = render_document(&snapshot, &[]).unwrap();
+        assert!(rendered.contains("priority: 3\n"), "{rendered}");
+        assert!(!rendered.contains("priority: 3.0"), "{rendered}");
+        assert!(rendered.contains("score: 3.5\n"), "{rendered}");
+    }
 }

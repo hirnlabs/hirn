@@ -21,7 +21,7 @@ pub fn parse_document(source: &str) -> Result<DocumentSnapshot> {
         .collect();
 
     let (mut blocks, anchor_map) = parse_blocks_with_anchors(&body);
-    let ids: Vec<BlockId> = {
+    let ids: Vec<(BlockId, bool)> = {
         let mut occurrences = HashMap::new();
         let mut seen = HashSet::new();
         blocks
@@ -32,15 +32,20 @@ pub fn parse_document(source: &str) -> Result<DocumentSnapshot> {
                 if let Some(explicit) = anchor_map.get(&idx)
                     && seen.insert(explicit.clone())
                 {
-                    explicit.clone()
+                    (explicit.clone(), true)
                 } else {
-                    det
+                    (det, false)
                 }
             })
             .collect()
     };
-    for (block, id) in blocks.iter_mut().zip(ids) {
+    for (block, (id, anchored)) in blocks.iter_mut().zip(ids) {
         block.id = id;
+        if anchored {
+            block
+                .meta
+                .insert("anchored".into(), serde_json::Value::Bool(true));
+        }
     }
     Ok(DocumentSnapshot {
         frontmatter,
@@ -257,6 +262,21 @@ mod tests {
         assert_eq!(
             doc.blocks[1].id,
             BlockId::deterministic("paragraph", "Second.", 0)
+        );
+    }
+
+    #[test]
+    fn is_anchored_set_only_for_accepted_explicit_anchors() {
+        let md = "Anchored.\n<!-- ^a1 -->\n\nPlain.\n\nDuplicate.\n<!-- ^a1 -->\n";
+        let doc = parse_document(md).unwrap();
+        assert_eq!(doc.blocks.len(), 3);
+        assert!(doc.blocks[0].is_anchored());
+        assert_eq!(doc.blocks[0].id, BlockId::new("a1"));
+        assert!(!doc.blocks[1].is_anchored());
+        assert!(!doc.blocks[2].is_anchored());
+        assert_eq!(
+            doc.blocks[2].id,
+            BlockId::deterministic("paragraph", "Duplicate.", 0)
         );
     }
 }

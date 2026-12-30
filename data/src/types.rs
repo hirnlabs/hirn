@@ -94,6 +94,49 @@ impl From<String> for DocPath {
     }
 }
 
+/// Immutable 16-character Tier 2 document identifier (or reserved `__manifest__`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DocId(String);
+
+impl DocId {
+    pub const MANIFEST: &'static str = "__manifest__";
+
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn generate() -> Self {
+        Self(nanoid::nanoid!(16))
+    }
+
+    pub fn manifest() -> Self {
+        Self(Self::MANIFEST.to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DocId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for DocId {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<String> for DocId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
 /// Stable 10-character block identifier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -246,6 +289,13 @@ impl Block {
             .and_then(serde_json::Value::as_bool)
     }
 
+    pub fn is_anchored(&self) -> bool {
+        self.meta
+            .get("anchored")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
     /// `<!-- ^id -->` anchor comment for this block.
     pub fn anchor(&self) -> String {
         format!("<!-- ^{} -->", self.id)
@@ -280,8 +330,19 @@ impl PropertyValue {
         match self {
             Self::Null => serde_json::Value::Null,
             Self::Bool(v) => serde_json::Value::Bool(*v),
-            Self::Number(v) => serde_json::Number::from_f64(*v)
-                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            Self::Number(v) => {
+                if v.is_finite()
+                    && v.fract() == 0.0
+                    && *v >= (i64::MIN as f64)
+                    && *v < (i64::MAX as f64)
+                    && (*v as i64) as f64 == *v
+                {
+                    serde_json::Value::Number(serde_json::Number::from(*v as i64))
+                } else {
+                    serde_json::Number::from_f64(*v)
+                        .map_or(serde_json::Value::Null, serde_json::Value::Number)
+                }
+            }
             Self::String(v) => serde_json::Value::String(v.clone()),
             Self::List(_) | Self::Map(_) => {
                 serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
@@ -448,6 +509,95 @@ impl ProjectLayout {
 
     pub fn crdt_db(&self) -> PathBuf {
         self.hirn_dir().join("crdt.db")
+    }
+
+    pub fn project_toml(&self) -> PathBuf {
+        self.hirn_dir().join("project.toml")
+    }
+
+    /// Read the immutable Project Slug stored in `.hirn/project.toml`, if present.
+    pub fn project_slug(&self) -> crate::error::Result<Option<String>> {
+        let path = self.project_toml();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| crate::error::Error::io(&path, e))?;
+        let parsed: ProjectConfig = toml::from_str(&raw).map_err(|e| {
+            crate::error::Error::Invalid(format!("invalid {}: {e}", path.display()))
+        })?;
+        let slug = parsed.slug.trim();
+        if slug.is_empty() {
+            return Err(crate::error::Error::Invalid(format!(
+                "{} `slug` cannot be empty",
+                path.display()
+            )));
+        }
+        Ok(Some(slug.to_string()))
+    }
+
+    /// Return the existing Project Slug from `.hirn/project.toml`, or write one
+    /// derived from the current folder name if the file does not yet exist.
+    pub fn ensure_project_slug(&self) -> crate::error::Result<String> {
+        if let Some(existing) = self.project_slug()? {
+            return Ok(existing);
+        }
+        let slug = default_project_slug(&self.root);
+        let hirn_dir = self.hirn_dir();
+        std::fs::create_dir_all(&hirn_dir).map_err(|e| crate::error::Error::io(&hirn_dir, e))?;
+        let path = self.project_toml();
+        let body = toml::to_string(&ProjectConfig { slug: slug.clone() }).map_err(|e| {
+            crate::error::Error::Invalid(format!("failed to serialize project.toml: {e}"))
+        })?;
+        let tmp = hirn_dir.join(format!(".project.toml.{}.tmp", nanoid::nanoid!(8)));
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(|e| crate::error::Error::io(&tmp, e))?;
+            file.write_all(body.as_bytes())
+                .map_err(|e| crate::error::Error::io(&tmp, e))?;
+            file.sync_all()
+                .map_err(|e| crate::error::Error::io(&tmp, e))?;
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            crate::error::Error::io(&path, e)
+        })?;
+        Ok(slug)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ProjectConfig {
+    slug: String,
+}
+
+fn default_project_slug(root: &Path) -> String {
+    let canonical = std::fs::canonicalize(root).ok();
+    let folder = canonical
+        .as_deref()
+        .unwrap_or(root)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("project");
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in folder.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "project".to_string()
+    } else {
+        slug
     }
 }
 

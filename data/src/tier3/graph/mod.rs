@@ -20,7 +20,11 @@ impl GraphIndex {
         std::fs::create_dir_all(&hirn_dir).map_err(|e| Error::io(&hirn_dir, e))?;
         let db = GrafeoDB::open(hirn_dir.join("graph.grafeo")).map_err(|error| {
             let message = error.to_string();
-            if message.contains("locked by another process") {
+            if message.contains("GRAFEO-S004")
+                || message.contains("Database locked")
+                || message.contains("locked by another process")
+                || message.contains("held by another process")
+            {
                 Error::GraphLocked(message)
             } else {
                 Error::Graph(message)

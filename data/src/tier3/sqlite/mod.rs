@@ -129,10 +129,33 @@ impl IndexDb {
         file: Option<&Path>,
     ) -> Result<()> {
         let fingerprint = file.map(FileFingerprint::of).transpose()?;
+        self.derive_document_with_fingerprint(doc, type_name, snapshot, fingerprint.as_ref())
+    }
+
+    pub(crate) fn derive_document_with_fingerprint(
+        &mut self,
+        doc: &DocPath,
+        type_name: Option<&TypeName>,
+        snapshot: &DocumentSnapshot,
+        fingerprint: Option<&FileFingerprint>,
+    ) -> Result<()> {
         self.write_tx(|tx| {
             write_frontmatter(tx, doc, type_name, &snapshot.frontmatter)?;
             write_blocks(tx, doc, &snapshot.blocks)?;
-            if let Some(fp) = &fingerprint {
+            if let Some(fp) = fingerprint {
+                write_fingerprint(tx, doc, fp)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Batch-update `document_files` fingerprints in a single SQLite write transaction.
+    pub fn update_file_fingerprints(&self, updates: &[(DocPath, FileFingerprint)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.write_tx(|tx| {
+            for (doc, fp) in updates {
                 write_fingerprint(tx, doc, fp)?;
             }
             Ok(())
@@ -690,16 +713,21 @@ pub struct FileFingerprint {
     pub hash: String,
 }
 
+pub(crate) fn metadata_mtime_size(metadata: &std::fs::Metadata) -> (i64, i64) {
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+    (mtime_ns, size)
+}
+
 impl FileFingerprint {
     pub fn of(path: &Path) -> Result<Self> {
         let metadata = std::fs::metadata(path).map_err(|e| Error::io(path, e))?;
-        let mtime_ns = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-        let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+        let (mtime_ns, size) = metadata_mtime_size(&metadata);
         let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
         Ok(Self {

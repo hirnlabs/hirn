@@ -141,10 +141,15 @@ pub fn discover(project_root: &Path) -> Result<Vec<TypeFolder>> {
 }
 
 pub(crate) fn schema_fingerprint(root: &Path) -> Result<String> {
+    let dirs: Vec<String> = discover(root)?.into_iter().map(|f| f.dir).collect();
+    schema_fingerprint_from_dirs(root, &dirs)
+}
+
+pub(crate) fn schema_fingerprint_from_dirs(root: &Path, dirs: &[String]) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
-    for folder in discover(root)? {
-        hasher.update(folder.dir.as_bytes());
-        let path = root.join(&folder.dir).join("schema.toml");
+    for dir in dirs {
+        hasher.update(dir.as_bytes());
+        let path = root.join(dir).join("schema.toml");
         let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
         hasher.update(&bytes);
     }

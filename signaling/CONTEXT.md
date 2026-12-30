@@ -1,11 +1,13 @@
 # Signaling Context
 
-Minimal Rust WebRTC signaling server and encrypted store-and-forward message relay for Hirn.
+Optional, minimal self-hostable `iroh-relay` and blind encrypted store-and-forward relay for Hirn (postponed for v1 LAN-only sync).
 
 ## Language
 
-**Signaling Server**:
-The minimal Rust WebRTC handshake relay server (`axum` + `tokio`) facilitating peer-to-peer data channel negotiation and containerized as a tiny Docker image (~15MB). Evaluates Matrix Protocol MSC3401 signaling standards for peer discovery.
+**Relay Server**:
+The minimal Rust relay companion (`axum` + `tokio` + embedded `iroh-relay`) providing optional WAN rendezvous and packet forwarding when direct LAN or P2P connections are unavailable.
+_Avoid_: Signaling server, TURN server, Coordinator
 
 **Encrypted Relay Queue**:
-An append-only store-and-forward queue holding encrypted binary envelopes for offline device synchronization, referencing Matrix Megolm/Olm E2EE event queue mechanics.
+An append-only store-and-forward queue holding opaque Blind Relay Envelopes for asynchronous offline Device synchronization with zero plaintext inspection.
+_Avoid_: Message broker, Cloud vault, Backup store

@@ -20,7 +20,8 @@ use crate::tier3::sqlite::{
     delete_vectors, read_chunk_hashes, replace_document_vectors, search_vectors,
 };
 use crate::types::{
-    Block, BlockId, BlockKind, DocPath, DocumentSnapshot, ProjectLayout, PropertyValue, TypeName,
+    Block, BlockId, BlockKind, DocId, DocPath, DocumentSnapshot, ProjectLayout, PropertyValue,
+    TypeName,
 };
 
 const NOTE_SCHEMA: &str = r#"
@@ -90,11 +91,11 @@ fn sample_snapshot() -> DocumentSnapshot {
     parse_document(LORO_SAMPLE).unwrap()
 }
 
-fn delta_count(root: &Path, doc: &DocPath) -> i64 {
+fn delta_count(root: &Path, id: &DocId) -> i64 {
     let conn = rusqlite::Connection::open(ProjectLayout::new(root).crdt_db()).unwrap();
     conn.query_row(
-        "SELECT count(*) FROM crdt_deltas WHERE doc_key = ?1",
-        [doc.as_str()],
+        "SELECT count(*) FROM crdt_deltas WHERE doc_uuid = ?1",
+        [id.as_str()],
         |row| row.get(0),
     )
     .unwrap()
@@ -373,7 +374,7 @@ fn append_then_edit_keeps_other_blocks() {
 fn store_appends_deltas_and_compacts_on_request() {
     let dir = tempfile::tempdir().unwrap();
     let store = LoroStore::open(dir.path()).unwrap();
-    let doc = DocPath::new("folder/note.md");
+    let doc = DocId::generate();
     let document = LoroDocument::from_snapshot(&sample_snapshot()).unwrap();
 
     store.save(&doc, &document).unwrap();
@@ -394,7 +395,7 @@ fn store_appends_deltas_and_compacts_on_request() {
 fn store_auto_compacts_after_delta_threshold() {
     let dir = tempfile::tempdir().unwrap();
     let store = LoroStore::open(dir.path()).unwrap();
-    let doc = DocPath::new("notes/auto-compact.md");
+    let doc = DocId::generate();
     let document = LoroDocument::from_snapshot(&sample_snapshot()).unwrap();
     store.save(&doc, &document).unwrap();
 
@@ -416,7 +417,7 @@ fn store_auto_compacts_after_delta_threshold() {
 fn store_compaction_preserves_pending_updates() {
     let dir = tempfile::tempdir().unwrap();
     let store = LoroStore::open(dir.path()).unwrap();
-    let doc = DocPath::new("notes/out-of-order.md");
+    let doc = DocId::generate();
 
     let peer_a = LoroDocument::from_snapshot(&sample_snapshot()).unwrap();
     let base = peer_a.export_snapshot().unwrap();
@@ -460,7 +461,7 @@ fn concurrent_stores_merge_distinct_writes_in_crdt_db() {
     let dir = tempfile::tempdir().unwrap();
     let left_store = LoroStore::open(dir.path()).unwrap();
     let right_store = LoroStore::open(dir.path()).unwrap();
-    let doc = DocPath::new("notes/shared.md");
+    let doc = DocId::generate();
 
     let base = LoroDocument::from_snapshot(&sample_snapshot()).unwrap();
     assert!(left_store.create_snapshot_if_absent(&doc, &base).unwrap());
@@ -486,11 +487,11 @@ fn concurrent_stores_merge_distinct_writes_in_crdt_db() {
 #[test]
 fn echo_guard_recognises_our_own_write_once() {
     let guard = EchoGuard::default();
-    let path = Path::new("notes/note.md");
-    guard.expect(path, "written by us");
-    assert!(guard.consume_echo(path, "written by us"));
-    assert!(!guard.consume_echo(path, "written by us"));
-    assert!(!guard.consume_echo(path, "edited elsewhere"));
+    let doc = DocPath::new("notes/note.md");
+    guard.expect(&doc, b"written by us");
+    assert!(guard.consume_echo(&doc, b"written by us"));
+    assert!(!guard.consume_echo(&doc, b"written by us"));
+    assert!(!guard.consume_echo(&doc, b"edited elsewhere"));
 }
 
 // --- Tier 3 SQLite, vectors & graph ---

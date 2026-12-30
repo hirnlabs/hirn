@@ -314,7 +314,8 @@ mod tests {
                 ..NewDocumentRequest::default()
             })
             .unwrap();
-        assert!(res.content.contains("priority: 3"), "{}", res.content);
+        assert!(res.content.contains("priority: 3\n"), "{}", res.content);
+        assert!(!res.content.contains("priority: 3.0"), "{}", res.content);
         assert!(res.content.contains("done: false"), "{}", res.content);
 
         let folder = TypeFolder::load(dir.path(), "tasks").unwrap();

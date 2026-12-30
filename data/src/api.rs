@@ -1,4 +1,4 @@
-//! Public command-level APIs behind the `hirn-data` CLI and SDK.
+//! Public command-level APIs behind the `hirn data` CLI and SDK.
 
 mod find;
 mod links;
@@ -65,11 +65,11 @@ impl FreshnessReport {
             .or_else(|| self.missing_files.first())
             .or_else(|| self.orphaned_documents.first());
         match first {
-            Some(path) => format!("index is stale ({path}); run `hirn-data rebuild` to refresh it"),
+            Some(path) => format!("index is stale ({path}); run `hirn data rebuild` to refresh it"),
             None if self.schema_changed => {
-                "schema changed since the index was built; run `hirn-data rebuild`".to_string()
+                "schema changed since the index was built; run `hirn data rebuild`".to_string()
             }
-            None => "index is stale; run `hirn-data rebuild` to refresh it".to_string(),
+            None => "index is stale; run `hirn data rebuild` to refresh it".to_string(),
         }
     }
 }
@@ -107,6 +107,7 @@ pub fn init_project(root: &Path, type_name: Option<&str>) -> Result<InitReport> 
         }
     }
     let mut backend = DataBackend::open(root)?;
+    backend.ensure_project_slug()?;
     Ok(InitReport {
         import: backend.import_project()?,
         created_type,
@@ -275,15 +276,69 @@ impl DataBackend {
             documents: 0,
             skipped: Vec::new(),
         };
+        self.ensure_manifest_row()?;
+        let live_paths: HashSet<DocPath> = {
+            let manifest = self.load_manifest()?;
+            let states = self.store.all_doc_states()?;
+            manifest
+                .markdown_entries()
+                .into_iter()
+                .filter(|entry| {
+                    let vv = states.get(&entry.doc_id).map(|s| &s.version_vector);
+                    let deleted = match vv {
+                        Some(vv) => crate::tier2::is_markdown_deleted(entry, vv),
+                        None => crate::tier2::is_markdown_deleted(entry, &loro::VersionVector::default()),
+                    };
+                    !deleted
+                })
+                .map(|entry| entry.path)
+                .collect()
+        };
+
+        let mut new_registrations: Vec<(crate::types::DocId, DocPath)> = Vec::new();
         for doc in project_documents(&self.root)? {
-            match self.load(&doc) {
-                Ok(_) => {
-                    self.release(&doc);
+            if live_paths.contains(&doc) {
+                match self.load(&doc) {
+                    Ok(_) => {
+                        self.release(&doc);
+                        report.documents += 1;
+                    }
+                    Err(error) => report.skipped.push((doc.to_string(), error.to_string())),
+                }
+                continue;
+            }
+            let res: Result<(crate::types::DocId, DocPath)> = (|| {
+                let fs_path = doc.to_fs_path(&self.root);
+                let source = std::fs::read_to_string(&fs_path).map_err(|e| Error::io(&fs_path, e))?;
+                let parsed = crate::tier1::parse_document(&source)?;
+                let new_id = crate::types::DocId::generate();
+                let genesis = crate::tier2::LoroDocument::from_snapshot_with_peer_id(
+                    &parsed,
+                    self.store.peer_id(),
+                )?;
+                self.store.create_snapshot_if_absent(&new_id, &genesis)?;
+                let type_name = self.resolve_type(&doc, &parsed);
+                self.derive(&doc, type_name.as_ref(), &parsed)?;
+                self.materialized_paths.insert(new_id.clone(), doc.clone());
+                Ok((new_id, doc.clone()))
+            })();
+            match res {
+                Ok(pair) => {
+                    new_registrations.push(pair);
                     report.documents += 1;
                 }
                 Err(error) => report.skipped.push((doc.to_string(), error.to_string())),
             }
         }
+        if !new_registrations.is_empty() {
+            self.update_manifest(|manifest| {
+                for (id, path) in &new_registrations {
+                    manifest.register_markdown(id, path)?;
+                }
+                Ok(())
+            })?;
+        }
+        self.sync_schema_assets(&self.folders)?;
         let schema_hash = schema_fingerprint(&self.root)?;
         self.index.set_meta("schema_hash", &schema_hash)?;
         Ok(report)
@@ -473,7 +528,8 @@ impl DataBackend {
         };
         let vectors = self.index.vector_count()?;
         let embeddable_blocks = self.index.embeddable_block_count()?;
-        let audit = self.store.audit(&self.root)?;
+        let manifest = self.load_manifest()?;
+        let audit = self.store.audit(&manifest, &self.root)?;
         let mut issues = Vec::new();
         if !freshness.fresh {
             issues.push(freshness.hint());

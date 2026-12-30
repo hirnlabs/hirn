@@ -31,8 +31,10 @@ pub mod api;
 pub mod backend;
 pub(crate) mod diff;
 pub mod error;
+mod reconcile;
 pub mod rpc;
 mod search;
+pub mod sync_hooks;
 pub(crate) mod tier1;
 pub(crate) mod tier2;
 pub(crate) mod tier3;
@@ -41,13 +43,21 @@ pub mod vector;
 
 pub use backend::{DataBackend, LoadedDocument};
 pub use error::{Error, Result};
+pub use reconcile::DiskReconcileReport;
+pub use sync_hooks::{
+    DataEvent, EventOrigin, ManifestAssetSummary, ManifestDocSummary, ManifestSummary,
+    RemoteApplyReport, version_vector_includes,
+};
 pub use tier1::links::LinkRewrite;
 pub use tier1::lint::{LintFinding, LintSeverity};
-pub use tier2::{FLUSH_INTERVAL_MS, FileEvent, FileEventKind, LoroDocument, Watcher};
+pub use tier2::{
+    AssetEntry, AssetKind, FLUSH_INTERVAL_MS, FileEvent, FileEventKind, LoroDocument,
+    MarkdownEntry, Watcher,
+};
 pub use tier3::FullTextHit;
 pub use types::{
-    Block, BlockId, BlockKind, DocPath, DocumentSnapshot, NodeHandle, ProjectLayout, PropertyType,
-    PropertyValue, TypeName,
+    Block, BlockId, BlockKind, DocId, DocPath, DocumentSnapshot, NodeHandle, ProjectLayout,
+    PropertyType, PropertyValue, TypeName,
 };
 pub use vector::{
     BlockEmbedding, Embedder, EmbeddingSpec, PendingChunk, PendingDocChunks, VectorHit, chunk_hash,

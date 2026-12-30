@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::backend::DataBackend;
 use crate::error::{Error, Result};
+use crate::sync_hooks::{DataEvent, EventOrigin};
 use crate::types::{BlockKind, DocPath, NodeHandle, PropertyValue, TypeName};
 
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -22,6 +23,14 @@ const METHOD_TABLE: &[(&str, &str, bool)] = &[
     ("changeType", "data.doc.changeType", true),
     ("query", "data.query", false),
     ("retrieve", "data.retrieve", false),
+    ("find", "data.find", false),
+    ("new", "data.new", true),
+    ("set", "data.set", true),
+    ("mv", "data.mv", true),
+    ("lint", "data.lint", false),
+    ("summary", "data.summary", false),
+    ("rebuild", "data.rebuild", true),
+    ("doctor", "data.doctor", false),
     ("mutate", "data.mutate", true),
 ];
 
@@ -80,15 +89,132 @@ pub struct RpcServer {
 
 impl RpcServer {
     pub fn new(backend: DataBackend) -> Self {
+        Self::from_shared(Arc::new(Mutex::new(backend)))
+    }
+
+    pub fn from_shared(backend: Arc<Mutex<DataBackend>>) -> Self {
         Self {
-            backend: Arc::new(Mutex::new(backend)),
+            backend,
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
             next_subscription: AtomicU64::new(1),
         }
     }
 
+    pub fn backend(&self) -> Arc<Mutex<DataBackend>> {
+        Arc::clone(&self.backend)
+    }
+
+    pub fn flush_backend_events(&self) -> Vec<Value> {
+        let events = match self.backend.lock() {
+            Ok(mut backend) => backend.drain_events(),
+            Err(_) => return Vec::new(),
+        };
+        self.bridge_events(events)
+    }
+
+    fn bridge_events(&self, events: Vec<DataEvent>) -> Vec<Value> {
+        let mut out = Vec::new();
+        for event in events {
+            let mapped = match event {
+                DataEvent::DocUpdated { path, origin, .. }
+                    if matches!(origin, EventOrigin::ExternalDisk | EventOrigin::RemoteSync) =>
+                {
+                    let op = match origin {
+                        EventOrigin::ExternalDisk => "externalEdit",
+                        EventOrigin::RemoteSync => "remoteUpdate",
+                        EventOrigin::Local => continue,
+                    };
+                    Some((
+                        ChangeNotification {
+                            doc_path: path.clone(),
+                            handles: vec![NodeHandle::document(path)],
+                            operation: op.to_string(),
+                        },
+                        "data.mutate",
+                    ))
+                }
+                DataEvent::DocRenamed {
+                    from,
+                    to,
+                    origin: EventOrigin::ExternalDisk | EventOrigin::RemoteSync,
+                    ..
+                } => {
+                    Some((
+                        ChangeNotification {
+                            doc_path: to.clone(),
+                            handles: vec![NodeHandle::document(from), NodeHandle::document(to)],
+                            operation: "rename".to_string(),
+                        },
+                        "data.doc.rename",
+                    ))
+                }
+                DataEvent::DocDeleted {
+                    path,
+                    origin: EventOrigin::ExternalDisk | EventOrigin::RemoteSync,
+                    ..
+                } => {
+                    Some((
+                        ChangeNotification {
+                            doc_path: path.clone(),
+                            handles: vec![NodeHandle::document(path)],
+                            operation: "deleteDoc".to_string(),
+                        },
+                        "data.doc.delete",
+                    ))
+                }
+                DataEvent::ConflictCreated {
+                    canonical,
+                    conflict,
+                    ..
+                } => Some((
+                    ChangeNotification {
+                        doc_path: conflict.clone(),
+                        handles: vec![
+                            NodeHandle::document(canonical),
+                            NodeHandle::document(conflict),
+                        ],
+                        operation: "conflict".to_string(),
+                    },
+                    "data.doc.rename",
+                )),
+                DataEvent::FileWritten {
+                    path,
+                    origin: EventOrigin::ExternalDisk | EventOrigin::RemoteSync,
+                    ..
+                } => {
+                    Some((
+                        ChangeNotification {
+                            doc_path: path.clone(),
+                            handles: vec![NodeHandle::document(path)],
+                            operation: "fileWritten".to_string(),
+                        },
+                        "data.mutate",
+                    ))
+                }
+                DataEvent::SchemaReloaded {
+                    origin: EventOrigin::ExternalDisk | EventOrigin::RemoteSync,
+                } => {
+                    Some((
+                        ChangeNotification {
+                            doc_path: DocPath::new(""),
+                            handles: Vec::new(),
+                            operation: "schemaReloaded".to_string(),
+                        },
+                        "data.query",
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((change, method)) = mapped {
+                out.extend(self.emit_notification(change, method));
+            }
+        }
+        out
+    }
+
     pub fn drain_notifications(&self) -> Vec<Value> {
+        self.flush_backend_events();
         self.pending
             .lock()
             .map(|mut pending| std::mem::take(&mut *pending))
@@ -149,7 +275,14 @@ impl RpcServer {
             "data.doc.changeType" => self.doc_change_type(params),
             "data.query" => self.query(params),
             "data.retrieve" => self.retrieve(params),
+            "data.find" => self.find(params),
+            "data.new" => self.new_doc(params),
+            "data.set" => self.set(params),
+            "data.mv" => self.mv(params),
             "data.lint" => self.lint(params),
+            "data.summary" => self.summary(),
+            "data.rebuild" => self.rebuild(),
+            "data.doctor" => self.doctor(),
             "data.mutate" => self.mutate(params),
             "data.subscribe" => self.subscribe(params),
             "data.unsubscribe" => self.unsubscribe(params),
@@ -181,10 +314,13 @@ impl RpcServer {
         method: &str,
         f: impl FnOnce(&mut DataBackend) -> Result<T>,
     ) -> Result<(T, Vec<Value>)> {
-        let out = {
+        let (out, events) = {
             let mut backend = self.lock()?;
-            f(&mut backend)?
+            let out = f(&mut backend)?;
+            let events = backend.drain_events();
+            (out, events)
         };
+        self.bridge_events(events);
         let notifications = self.emit_change(&NodeHandle::document(doc.clone()), op, method);
         Ok((out, notifications))
     }
@@ -229,7 +365,12 @@ impl RpcServer {
     fn doc_rename(&self, params: &Value) -> Result<Value> {
         let doc = doc_param(params)?;
         let new_path = DocPath::new(str_param(params, "to")?);
-        self.lock()?.rename(&doc, &new_path)?;
+        let events = {
+            let mut backend = self.lock()?;
+            backend.rename(&doc, &new_path)?;
+            backend.drain_events()
+        };
+        self.bridge_events(events);
         self.emit_move_change(&doc, &new_path, "rename", "data.doc.rename");
         Ok(json!({
             "doc_path": new_path.as_str(),
@@ -248,12 +389,14 @@ impl RpcServer {
     fn doc_change_type(&self, params: &Value) -> Result<Value> {
         let doc = doc_param(params)?;
         let target = TypeName::new(str_param(params, "type")?);
-        let (moved, violations) = {
+        let (moved, violations, events) = {
             let mut backend = self.lock()?;
             let moved = backend.path_in_type(&doc, &target)?;
             let violations = backend.change_type(&doc, &target)?;
-            (moved, violations)
+            let events = backend.drain_events();
+            (moved, violations, events)
         };
+        self.bridge_events(events);
         self.emit_move_change(&doc, &moved, "changeType", "data.doc.changeType");
         Ok(json!({
             "doc_path": moved.as_str(),
@@ -267,7 +410,21 @@ impl RpcServer {
         let backend = self.lock()?;
         let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
         if let Some(sql) = params.get("sql").and_then(Value::as_str) {
-            return Ok(json!({ "rows": attach_handles(backend.query_sql(sql)?) }));
+            let rows = match params.get("params") {
+                None | Some(Value::Null) => backend.query_sql(sql)?,
+                Some(Value::Array(values)) => backend.query_sql_params(sql, values)?,
+                Some(Value::Object(map)) => {
+                    let named: Vec<(String, Value)> =
+                        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    backend.query_sql_named(sql, &named)?
+                }
+                Some(_) => {
+                    return Err(Error::Invalid(
+                        "`params` must be an array (positional) or object (named)".into(),
+                    ));
+                }
+            };
+            return Ok(json!({ "rows": attach_handles(rows) }));
         }
         if let Some(cypher) = params.get("graph").and_then(Value::as_str) {
             return Ok(json!({ "rows": attach_handles(backend.query_graph(cypher)?) }));
@@ -305,10 +462,214 @@ impl RpcServer {
         Ok(json!({ "hits": hits }))
     }
 
-    fn lint(&self, params: &Value) -> Result<Value> {
-        let doc = doc_param(params)?;
+    fn find(&self, params: &Value) -> Result<Value> {
+        let query = crate::api::FindQuery {
+            text: params.get("text").and_then(Value::as_str).map(str::to_string),
+            properties: string_list_param(params, "properties")?,
+            tags: string_list_param(params, "tags")?,
+            type_name: params
+                .get("type_name")
+                .or_else(|| params.get("type"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            glob: params.get("glob").and_then(Value::as_str).map(str::to_string),
+            limit: params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            all: params.get("all").and_then(Value::as_bool).unwrap_or(false),
+            filenames_only: params
+                .get("filenames_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
         let backend = self.lock()?;
-        Ok(json!({ "findings": backend.lint(&doc)? }))
+        let hits = backend.find(&query)?;
+        Ok(json!({ "hits": hits }))
+    }
+
+    fn new_doc(&self, params: &Value) -> Result<Value> {
+        let type_name = params
+            .get("type_name")
+            .or_else(|| params.get("type"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Invalid("missing string parameter `type_name` (or `type`)".into()))?
+            .to_string();
+        let vars = match params.get("vars") {
+            None | Some(Value::Null) => std::collections::BTreeMap::new(),
+            Some(Value::Object(map)) => map
+                .iter()
+                .map(|(k, v)| (k.clone(), json_scalar_to_string(v)))
+                .collect(),
+            Some(_) => return Err(Error::Invalid("`vars` must be an object".into())),
+        };
+        let dry_run = !resolve_apply(params, true)?;
+        let req = crate::api::NewDocumentRequest {
+            type_name,
+            path: params.get("path").and_then(Value::as_str).map(str::to_string),
+            vars,
+            title: params.get("title").and_then(Value::as_str).map(str::to_string),
+            placeholders: params
+                .get("placeholders")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            dry_run,
+        };
+        let (res, events) = {
+            let mut backend = self.lock()?;
+            let res = backend.new_document(&req)?;
+            let events = if res.created {
+                backend.drain_events()
+            } else {
+                Vec::new()
+            };
+            (res, events)
+        };
+        if res.created {
+            self.bridge_events(events);
+            self.emit_change(&NodeHandle::document(DocPath::new(&res.path)), "new", "data.new");
+        }
+        serde_json::to_value(res).map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    fn set(&self, params: &Value) -> Result<Value> {
+        let docs = doc_list_param(params)?;
+        if docs.is_empty() {
+            return Err(Error::Invalid(
+                "data.set needs `docs` (array) or `doc` (string)".into(),
+            ));
+        }
+        let updates = updates_param(params)?;
+        if updates.is_empty() {
+            return Err(Error::Invalid("data.set needs non-empty `updates`".into()));
+        }
+        let string_mode = params
+            .get("string_mode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let apply = resolve_apply(params, false)?;
+        let (outcomes, events) = {
+            let mut backend = self.lock()?;
+            let outcomes = backend.set_properties(&docs, &updates, string_mode, apply)?;
+            let events = if apply {
+                backend.drain_events()
+            } else {
+                Vec::new()
+            };
+            (outcomes, events)
+        };
+        if apply {
+            self.bridge_events(events);
+            for doc in &docs {
+                self.emit_change(&NodeHandle::document(doc.clone()), "set", "data.set");
+            }
+        }
+        Ok(json!({ "outcomes": outcomes, "applied": apply }))
+    }
+
+    fn mv(&self, params: &Value) -> Result<Value> {
+        let from_str = params
+            .get("from")
+            .or_else(|| params.get("doc"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Invalid("missing string parameter `from`".into()))?;
+        let from = DocPath::new(from_str);
+        let to = DocPath::new(str_param(params, "to")?);
+        let apply = resolve_apply(params, false)?;
+        let (report, events) = {
+            let mut backend = self.lock()?;
+            let report = backend.move_with_links(&from, &to, apply)?;
+            let events = if report.applied {
+                backend.drain_events()
+            } else {
+                Vec::new()
+            };
+            (report, events)
+        };
+        if report.applied {
+            self.bridge_events(events);
+            self.emit_move_change(&from, &to, "mv", "data.mv");
+        }
+        serde_json::to_value(report).map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    fn lint(&self, params: &Value) -> Result<Value> {
+        let fix = params.get("fix").and_then(Value::as_bool).unwrap_or(false);
+        let type_filter = params
+            .get("type_name")
+            .or_else(|| params.get("type"))
+            .and_then(Value::as_str);
+        let rule_filter = params.get("rule").and_then(Value::as_str);
+        let paths = optional_doc_list_param(params)?;
+        if fix {
+            let apply = resolve_apply(params, false)?;
+            let (report, events) = {
+                let mut backend = self.lock()?;
+                let report = backend.lint_fix(&paths, type_filter, rule_filter, apply)?;
+                let events = if apply {
+                    backend.drain_events()
+                } else {
+                    Vec::new()
+                };
+                (report, events)
+            };
+            if apply {
+                let changed_set: std::collections::HashSet<&str> =
+                    report.changed_files.iter().map(String::as_str).collect();
+                let remaining = events
+                    .into_iter()
+                    .filter(|ev| {
+                        !matches!(
+                            ev,
+                            DataEvent::DocUpdated {
+                                path,
+                                origin: EventOrigin::ExternalDisk,
+                                ..
+                            } if changed_set.contains(path.as_str())
+                        )
+                    })
+                    .collect();
+                self.bridge_events(remaining);
+                for path in &report.changed_files {
+                    self.emit_change(&NodeHandle::document(DocPath::new(path)), "lint", "data.lint");
+                }
+            }
+            return serde_json::to_value(report).map_err(|e| Error::Internal(e.to_string()));
+        }
+
+        let backend = self.lock()?;
+        let is_single_doc = params.get("doc").and_then(Value::as_str).is_some()
+            && params.get("paths").is_none()
+            && type_filter.is_none()
+            && rule_filter.is_none();
+        if is_single_doc {
+            let doc = doc_param(params)?;
+            return Ok(json!({ "findings": backend.lint(&doc)? }));
+        }
+        let report = backend.lint_project(&paths, type_filter, rule_filter)?;
+        serde_json::to_value(report).map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    fn summary(&self) -> Result<Value> {
+        let backend = self.lock()?;
+        serde_json::to_value(backend.summary()?).map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    fn rebuild(&self) -> Result<Value> {
+        let (report, events) = {
+            let mut backend = self.lock()?;
+            let report = backend.rebuild_index_preserving_vectors()?;
+            let events = backend.drain_events();
+            (report, events)
+        };
+        self.bridge_events(events);
+        self.emit_change(&NodeHandle::document(DocPath::new("")), "rebuild", "data.rebuild");
+        serde_json::to_value(report).map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    fn doctor(&self) -> Result<Value> {
+        let backend = self.lock()?;
+        serde_json::to_value(backend.doctor()?).map_err(|e| Error::Internal(e.to_string()))
     }
 
     fn mutate(&self, params: &Value) -> Result<Value> {
@@ -320,7 +681,7 @@ impl RpcServer {
         )
         .map_err(|e| Error::Invalid(format!("bad handle: {e}")))?;
         let operation = str_param(params, "op")?;
-        {
+        let events = {
             let mut backend = self.lock()?;
             backend.load(&handle.doc_path)?;
             let document = backend.open_doc(&handle.doc_path)?;
@@ -330,7 +691,9 @@ impl RpcServer {
             } else {
                 backend.flush(&handle.doc_path)?;
             }
-        }
+            backend.drain_events()
+        };
+        self.bridge_events(events);
         let notifications = self.emit_change(&handle, operation, "data.mutate");
         Ok(json!({
             "handle": handle,
@@ -567,6 +930,128 @@ fn usize_param(params: &Value, key: &str) -> Result<usize> {
         .ok_or_else(|| Error::Invalid(format!("missing integer parameter `{key}`")))
 }
 
+fn resolve_apply(params: &Value, default_apply: bool) -> Result<bool> {
+    let apply = params.get("apply").and_then(Value::as_bool);
+    let dry_run = params.get("dry_run").and_then(Value::as_bool);
+    match (apply, dry_run) {
+        (Some(true), Some(true)) => Err(Error::Invalid(
+            "cannot pass both `apply: true` and `dry_run: true`".into(),
+        )),
+        (Some(false), Some(false)) => Err(Error::Invalid(
+            "cannot pass both `apply: false` and `dry_run: false`".into(),
+        )),
+        (Some(a), _) => Ok(a),
+        (None, Some(d)) => Ok(!d),
+        (None, None) => Ok(default_apply),
+    }
+}
+
+fn string_list_param(params: &Value, key: &str) -> Result<Vec<String>> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| Error::Invalid(format!("`{key}` items must be strings")))
+            })
+            .collect(),
+        Some(_) => Err(Error::Invalid(format!("`{key}` must be an array of strings"))),
+    }
+}
+
+fn doc_list_param(params: &Value) -> Result<Vec<DocPath>> {
+    if let Some(docs) = params.get("docs") {
+        let items = docs
+            .as_array()
+            .ok_or_else(|| Error::Invalid("`docs` must be an array of paths".into()))?;
+        return items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(DocPath::new)
+                    .ok_or_else(|| Error::Invalid("`docs` items must be strings".into()))
+            })
+            .collect();
+    }
+    if let Some(doc) = params.get("doc").and_then(Value::as_str) {
+        return Ok(vec![DocPath::new(doc)]);
+    }
+    Ok(Vec::new())
+}
+
+fn optional_doc_list_param(params: &Value) -> Result<Vec<DocPath>> {
+    if let Some(paths) = params.get("paths") {
+        let items = paths
+            .as_array()
+            .ok_or_else(|| Error::Invalid("`paths` must be an array of paths".into()))?;
+        return items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(DocPath::new)
+                    .ok_or_else(|| Error::Invalid("`paths` items must be strings".into()))
+            })
+            .collect();
+    }
+    if let Some(doc) = params.get("doc").and_then(Value::as_str) {
+        return Ok(vec![DocPath::new(doc)]);
+    }
+    Ok(Vec::new())
+}
+
+fn updates_param(params: &Value) -> Result<Vec<(String, String)>> {
+    let Some(raw) = params.get("updates") else {
+        return Err(Error::Invalid("missing parameter `updates`".into()));
+    };
+    match raw {
+        Value::Object(map) => Ok(map
+            .iter()
+            .map(|(k, v)| (k.clone(), json_scalar_to_string(v)))
+            .collect()),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) => {
+                        let (k, v) = s.split_once('=').ok_or_else(|| {
+                            Error::Invalid(format!("update `{s}` must be `key=value`"))
+                        })?;
+                        out.push((k.trim().to_string(), v.to_string()));
+                    }
+                    Value::Object(obj) => {
+                        let key = obj
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| Error::Invalid("update object needs string `key`".into()))?;
+                        let val = obj
+                            .get("value")
+                            .ok_or_else(|| Error::Invalid("update object needs `value`".into()))?;
+                        out.push((key.to_string(), json_scalar_to_string(val)));
+                    }
+                    _ => {
+                        return Err(Error::Invalid(
+                            "`updates` array items must be `key=value` strings or `{key, value}` objects"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(Error::Invalid("`updates` must be an object or array".into())),
+    }
+}
+
+fn json_scalar_to_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Request, RpcServer};
@@ -705,5 +1190,47 @@ mod tests {
             "deleteDoc",
         ));
         assert_eq!(del_notes.len(), 2);
+    }
+
+    #[test]
+    fn external_backend_events_bridge_without_duplicating_local_rpc_mutations() {
+        let (_dir, server) = setup();
+        call(&server, "data.subscribe", json!({ "methods": ["data.query"] }));
+
+        // Local RPC mutation must emit exactly one notification (no duplicate from Local event).
+        let mut_resp = call(
+            &server,
+            "data.mutate",
+            json!({
+                "op": "set",
+                "handle": { "doc_path": "notes/a.md", "property_key": "title" },
+                "value": "LocalTitle",
+            }),
+        );
+        assert!(mut_resp["error"].is_null());
+        let local_notes = server.drain_notifications();
+        assert_eq!(local_notes.len(), 1);
+
+        // External edit directly on backend emits one notification via drain_notifications.
+        {
+            let mut backend = server.backend.lock().unwrap();
+            backend
+                .apply_external_edit(
+                    &DocPath::new("notes/a.md"),
+                    "---\ntitle: ExtTitle\n---\n\nFirst.\n\nSecond.\n\nThird.\n",
+                )
+                .unwrap();
+        }
+        let ext_notes = server.drain_notifications();
+        assert_eq!(ext_notes.len(), 1);
+        assert_eq!(ext_notes[0]["method"], "data.subscription.event");
+        assert_eq!(
+            ext_notes[0]["params"]["event"]["operation"],
+            "externalEdit"
+        );
+        assert_eq!(
+            ext_notes[0]["params"]["event"]["doc_path"],
+            "notes/a.md"
+        );
     }
 }

@@ -37,9 +37,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Write a document, keeping the body byte-identical on frontmatter-only edits.
-pub fn write_document(
-    path: &Path,
+/// Render a document to Markdown, keeping the body byte-identical on frontmatter-only edits.
+pub fn prepare_document(
     previous_source: Option<&str>,
     snapshot: &DocumentSnapshot,
     linked_blocks: &[&str],
@@ -65,6 +64,18 @@ pub fn write_document(
             }
         })
         .unwrap_or(rendered);
+    Ok(contents)
+}
+
+/// Write a document, keeping the body byte-identical on frontmatter-only edits.
+#[cfg(test)]
+pub fn write_document(
+    path: &Path,
+    previous_source: Option<&str>,
+    snapshot: &DocumentSnapshot,
+    linked_blocks: &[&str],
+) -> Result<String> {
+    let contents = prepare_document(previous_source, snapshot, linked_blocks)?;
     write_atomic(path, contents.as_bytes())?;
     Ok(contents)
 }
@@ -122,6 +133,15 @@ pub fn apply_external_edit(
     apply_external_edit_impl(document, base_source, source, false).map(|_| ())
 }
 
+/// Ingest an already-parsed external Markdown snapshot into `document`.
+pub(crate) fn apply_external_snapshot(
+    document: &LoroDocument,
+    parsed: &DocumentSnapshot,
+) -> Result<()> {
+    let current = document.snapshot()?;
+    apply_snapshot(document, &current, None, parsed)
+}
+
 /// Same as [`apply_external_edit`], also returning the block-level diff ops.
 #[cfg(test)]
 pub(crate) fn apply_external_edit_ops(
@@ -152,6 +172,38 @@ fn apply_external_edit_impl(
 
 fn blocks_equal(left: &Block, right: &Block) -> bool {
     left.kind == right.kind && left.text == right.text && left.meta == right.meta
+}
+
+fn block_bigrams(s: &str) -> (HashMap<(char, char), usize>, usize) {
+    let mut counts: HashMap<(char, char), usize> = HashMap::new();
+    let mut total = 0usize;
+    let mut chars = s.chars();
+    let Some(mut prev) = chars.next() else {
+        return (counts, 0);
+    };
+    for next in chars {
+        *counts.entry((prev, next)).or_insert(0) += 1;
+        total += 1;
+        prev = next;
+    }
+    (counts, total)
+}
+
+/// Sørensen–Dice similarity over character bigram multisets.
+fn block_similarity(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    let (counts_a, total_a) = block_bigrams(a);
+    let (counts_b, total_b) = block_bigrams(b);
+    if total_a == 0 || total_b == 0 {
+        return 0.0;
+    }
+    let intersection: usize = counts_a
+        .iter()
+        .filter_map(|(bigram, &count_a)| counts_b.get(bigram).map(|&count_b| count_a.min(count_b)))
+        .sum();
+    (2.0 * intersection as f64) / ((total_a + total_b) as f64)
 }
 
 /// Match `new` blocks to `old` blocks by explicit anchor id, Myers LCS + exact-text
@@ -208,9 +260,26 @@ fn match_blocks(old: &[Block], new: &[Block]) -> Vec<Option<usize>> {
         let gap_new: Vec<usize> = (prev_new..next_new)
             .filter(|&j| result[j].is_none())
             .collect();
-        for (i, j) in gap_old.into_iter().zip(gap_new) {
-            used_old[i] = true;
-            result[j] = Some(i);
+        let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
+        for &i in &gap_old {
+            for &j in &gap_new {
+                let sim = block_similarity(&old[i].text, &new[j].text);
+                if sim >= 0.5 {
+                    candidates.push((i, j, sim));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (i, j, _) in candidates {
+            if !used_old[i] && result[j].is_none() {
+                used_old[i] = true;
+                result[j] = Some(i);
+            }
         }
         prev_old = next_old + 1;
         prev_new = next_new + 1;
@@ -242,12 +311,7 @@ fn apply_snapshot(
     let mut used_cur = vec![false; current.blocks.len()];
     let mut desired: Vec<(BlockId, Block, bool)> = Vec::new();
     let mut used_ids: HashSet<BlockId> = HashSet::new();
-    let mut occurrences: HashMap<(&str, &str), usize> = HashMap::new();
-    let is_explicit: Vec<bool> = parsed
-        .blocks
-        .iter()
-        .map(|block| block.id != crate::tier1::next_deterministic_id(&mut occurrences, block))
-        .collect();
+    let is_explicit: Vec<bool> = parsed.blocks.iter().map(Block::is_anchored).collect();
 
     let cur_for_parsed = match_blocks(&current.blocks, &parsed.blocks);
     let base_ctx = base.map(|base| {
@@ -308,6 +372,7 @@ fn apply_snapshot(
         }
     }
 
+    let mut mutated = false;
     let blocks_container = document.blocks();
     let mut live_ids: Vec<BlockId> = current.blocks.iter().map(|b| b.id.clone()).collect();
     let target_set: HashSet<&BlockId> = desired.iter().map(|(id, _, _)| id).collect();
@@ -315,6 +380,7 @@ fn apply_snapshot(
         if !target_set.contains(&live_ids[idx]) {
             blocks_container.delete(idx, 1)?;
             live_ids.remove(idx);
+            mutated = true;
         }
     }
 
@@ -324,13 +390,15 @@ fn apply_snapshot(
                 blocks_container.mov(cur_pos, target_pos)?;
                 let moved = live_ids.remove(cur_pos);
                 live_ids.insert(target_pos, moved);
+                mutated = true;
             }
-            if needs_update {
-                document.update_block_at(target_pos, &block)?;
+            if needs_update && document.update_block_at(target_pos, &block)? {
+                mutated = true;
             }
         } else {
             document.insert_block_raw(target_pos, id.clone(), block.kind, &block.text, block.meta)?;
             live_ids.insert(target_pos, id);
+            mutated = true;
         }
     }
 
@@ -339,14 +407,18 @@ fn apply_snapshot(
         let externally_changed = base.is_none_or(|b| b.property(key) != Some(value));
         if externally_changed && current.property(key) != Some(value) {
             frontmatter.insert(key, loro_value(value))?;
+            mutated = true;
         }
     }
     for (key, _) in &current.frontmatter {
         if parsed.property(key).is_none() && base.is_none_or(|b| b.property(key).is_some()) {
             frontmatter.delete(key)?;
+            mutated = true;
         }
     }
-    document.commit();
+    if mutated {
+        document.commit();
+    }
     Ok(())
 }
 
@@ -485,5 +557,68 @@ mod tests {
         let written_task =
             write_document(&task_path, Some(task_source), &task_snapshot, &[]).unwrap();
         assert_eq!(written_task, "- [x] ship it\n");
+    }
+
+    #[test]
+    fn unrelated_replacement_mints_new_block_id() {
+        let base = "Alpha beta gamma delta epsilon.\n";
+        let document = LoroDocument::from_snapshot(&parse_document(base).unwrap()).unwrap();
+        let old_id = document.snapshot().unwrap().blocks[0].id.clone();
+
+        apply_external_edit(
+            &document,
+            None,
+            "Quantum mechanics governs subatomic particles.\n",
+        )
+        .unwrap();
+
+        let new_blocks = document.snapshot().unwrap().blocks;
+        assert_eq!(new_blocks.len(), 1);
+        assert_ne!(new_blocks[0].id, old_id);
+    }
+
+    #[test]
+    fn minor_edit_in_gap_preserves_block_id() {
+        let base = "The quick brown fox jumps over the lazy dog.\n";
+        let document = LoroDocument::from_snapshot(&parse_document(base).unwrap()).unwrap();
+        let old_id = document.snapshot().unwrap().blocks[0].id.clone();
+
+        apply_external_edit(
+            &document,
+            None,
+            "The quick brown fox leaps over the lazy dog.\n",
+        )
+        .unwrap();
+
+        let new_blocks = document.snapshot().unwrap().blocks;
+        assert_eq!(new_blocks.len(), 1);
+        assert_eq!(new_blocks[0].id, old_id);
+    }
+
+    #[test]
+    fn noop_external_edit_emits_no_ops_or_version_change() {
+        let base = "---\ntitle: Hello\npriority: 3\n---\n\nFirst paragraph.\n\nSecond.\n";
+        let document = LoroDocument::from_snapshot(&parse_document(base).unwrap()).unwrap();
+        let ops_before = document.raw().len_ops();
+        let vv_before = document.version_vector();
+
+        apply_external_edit(&document, None, base).unwrap();
+
+        assert_eq!(document.raw().len_ops(), ops_before);
+        assert_eq!(document.version_vector(), vv_before);
+    }
+
+    #[test]
+    fn explicit_anchor_survives_body_edit_write_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "Original text.\n<!-- ^keepme -->\n";
+        let mut snapshot = parse_document(source).unwrap();
+        assert!(snapshot.blocks[0].is_anchored());
+        snapshot.blocks[0].text = "Edited text.".into();
+
+        let path = dir.path().join("anchored.md");
+        let written = write_document(&path, Some(source), &snapshot, &[]).unwrap();
+        assert!(written.contains("Edited text."), "{written}");
+        assert!(written.contains("<!-- ^keepme -->"), "{written}");
     }
 }

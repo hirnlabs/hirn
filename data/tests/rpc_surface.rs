@@ -415,3 +415,290 @@ fn retrieve_serves_keyword_and_hybrid_and_query_rejects_string_vector() {
     assert_eq!(hybrid_hits[0]["fts_rank"], 1);
     assert_eq!(hybrid_hits[0]["vector_rank"], 1);
 }
+
+#[test]
+fn shared_rpc_server_preserves_change_listeners_and_external_events() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = fixture(&[("notes/schema.toml", NOTE_SCHEMA), ("notes/note.md", NOTE)]);
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed_cb = Arc::clone(&observed);
+    backend.add_change_listener(move |ev| {
+        observed_cb.lock().unwrap().push(ev.clone());
+    });
+
+    let shared = Arc::new(Mutex::new(backend));
+    let server = RpcServer::from_shared(Arc::clone(&shared));
+    assert!(Arc::ptr_eq(&shared, &server.backend()));
+
+    result(call(&server, 1, "data.subscribe", json!({})));
+
+    // Queue an ExternalDisk event on the shared backend BEFORE an RPC mutation.
+    {
+        let mut b = shared.lock().unwrap();
+        b.apply_external_edit(
+            &DocPath::new("notes/note.md"),
+            "---\ntitle: Protocol note\nstatus: draft\n---\n\n# RPC\n\nExternal pre-event.\n",
+        )
+        .unwrap();
+    }
+
+    // RPC mutation drains backend.events internally, yet:
+    // 1) listener still receives Local event synchronously, and
+    // 2) pre-existing ExternalDisk event is bridged to RPC notifications instead of dropped.
+    result(call(
+        &server,
+        2,
+        "data.mutate",
+        json!({
+            "op": "set",
+            "handle": { "doc_path": "notes/note.md", "property_key": "status" },
+            "value": "done",
+        }),
+    ));
+
+    let listener_events = observed.lock().unwrap();
+    assert!(listener_events.iter().any(|e| matches!(
+        e,
+        hirn_data::DataEvent::DocUpdated {
+            path,
+            origin: hirn_data::EventOrigin::Local,
+            ..
+        } if path.as_str() == "notes/note.md"
+    )));
+    assert!(listener_events.iter().any(|e| matches!(
+        e,
+        hirn_data::DataEvent::DocUpdated {
+            path,
+            origin: hirn_data::EventOrigin::ExternalDisk,
+            ..
+        } if path.as_str() == "notes/note.md"
+    )));
+    drop(listener_events);
+
+    let notes = server.drain_notifications();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n["params"]["event"]["operation"] == "externalEdit"),
+        "expected pre-existing ExternalDisk event to be preserved, got {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n["params"]["event"]["operation"] == "set"),
+        "expected RPC set notification, got {notes:?}"
+    );
+}
+
+#[test]
+fn rpc_cli_parity_new_find_set_mv_lint_summary_rebuild_doctor_and_sql_params() {
+    let dir = fixture(&[
+        ("notes/schema.toml", NOTE_SCHEMA),
+        ("notes/note.md", NOTE),
+        (
+            "notes/ref.md",
+            "---\ntitle: Ref\nstatus: draft\n---\n\nSee [[notes/note]] for details.\n",
+        ),
+    ]);
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+    let server = RpcServer::new(backend);
+
+    // 1. data.query with positional and named SQL parameters.
+    let pos = result(call(
+        &server,
+        1,
+        "data.query",
+        json!({
+            "sql": "SELECT doc_path FROM documents WHERE doc_path = ?1",
+            "params": ["notes/note.md"]
+        }),
+    ));
+    assert_eq!(pos["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(pos["rows"][0]["doc_path"], "notes/note.md");
+
+    let named = result(call(
+        &server,
+        2,
+        "data.query",
+        json!({
+            "sql": "SELECT doc_path FROM properties WHERE key = :k AND value = :v",
+            "params": { "k": "status", "v": "draft" }
+        }),
+    ));
+    assert_eq!(named["rows"].as_array().unwrap().len(), 2);
+
+    let bad_params = call(
+        &server,
+        3,
+        "data.query",
+        json!({ "sql": "SELECT 1", "params": "nope" }),
+    );
+    assert_eq!(bad_params["error"]["code"], codes::INVALID_PARAMS);
+
+    // 2. data.new (dry_run and create).
+    let preview = result(call(
+        &server,
+        4,
+        "data.new",
+        json!({
+            "type": "notes",
+            "path": "notes/created.md",
+            "title": "Created Note",
+            "vars": { "status": "draft" },
+            "dry_run": true
+        }),
+    ));
+    assert_eq!(preview["created"], false);
+    assert!(!dir.path().join("notes/created.md").exists());
+
+    let created = result(call(
+        &server,
+        5,
+        "data.new",
+        json!({
+            "type": "notes",
+            "path": "notes/created.md",
+            "title": "Created Note",
+            "vars": { "status": "draft" }
+        }),
+    ));
+    assert_eq!(created["created"], true);
+    assert!(dir.path().join("notes/created.md").exists());
+
+    // 3. data.find.
+    let found = result(call(
+        &server,
+        6,
+        "data.find",
+        json!({ "text": "transport", "type": "notes" }),
+    ));
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["doc_path"], "notes/note.md");
+
+    // 4. data.set (default dry_run Preview Gate, contradictory flags error, apply: true).
+    let conflict = call(
+        &server,
+        7,
+        "data.set",
+        json!({
+            "docs": ["notes/note.md"],
+            "updates": { "status": "done" },
+            "dry_run": true,
+            "apply": true
+        }),
+    );
+    assert_eq!(conflict["error"]["code"], codes::INVALID_PARAMS);
+
+    let set_preview = result(call(
+        &server,
+        8,
+        "data.set",
+        json!({
+            "docs": ["notes/note.md", "notes/created.md"],
+            "updates": { "status": "done" }
+        }),
+    ));
+    assert_eq!(set_preview["applied"], false);
+    assert_eq!(set_preview["outcomes"].as_array().unwrap().len(), 2);
+    assert!(
+        std::fs::read_to_string(dir.path().join("notes/note.md"))
+            .unwrap()
+            .contains("status: draft")
+    );
+
+    let set_applied = result(call(
+        &server,
+        9,
+        "data.set",
+        json!({
+            "docs": ["notes/note.md", "notes/created.md"],
+            "updates": ["status=review"],
+            "apply": true
+        }),
+    ));
+    assert_eq!(set_applied["applied"], true);
+    assert!(
+        std::fs::read_to_string(dir.path().join("notes/note.md"))
+            .unwrap()
+            .contains("status: review")
+    );
+    assert!(
+        std::fs::read_to_string(dir.path().join("notes/created.md"))
+            .unwrap()
+            .contains("status: review")
+    );
+
+    // 5. data.mv (preview gate + apply with wikilink rewrite).
+    let mv_preview = result(call(
+        &server,
+        10,
+        "data.mv",
+        json!({ "from": "notes/note.md", "to": "notes/moved.md" }),
+    ));
+    assert_eq!(mv_preview["applied"], false);
+    assert_eq!(mv_preview["rewrites"].as_array().unwrap().len(), 1);
+    assert!(dir.path().join("notes/note.md").exists());
+
+    let mv_applied = result(call(
+        &server,
+        11,
+        "data.mv",
+        json!({ "from": "notes/note.md", "to": "notes/moved.md", "apply": true }),
+    ));
+    assert_eq!(mv_applied["applied"], true);
+    assert!(!dir.path().join("notes/note.md").exists());
+    assert!(dir.path().join("notes/moved.md").exists());
+    assert!(
+        std::fs::read_to_string(dir.path().join("notes/ref.md"))
+            .unwrap()
+            .contains("[[notes/moved]]")
+    );
+
+    // 6. data.lint (project-wide + fix dry_run/apply).
+    write_file(
+        dir.path(),
+        "notes/dirty.md",
+        "---\ntitle: Dirty\n---\n\nTrailing spaces.   \n",
+    );
+    let lint_proj = result(call(&server, 12, "data.lint", json!({})));
+    assert!(lint_proj["findings"].is_array());
+    assert!(
+        !lint_proj["findings"].as_array().unwrap().is_empty(),
+        "expected findings for dirty.md"
+    );
+
+    let lint_fix_preview = result(call(
+        &server,
+        13,
+        "data.lint",
+        json!({ "paths": ["notes/dirty.md"], "fix": true }),
+    ));
+    assert_eq!(lint_fix_preview["applied"], false);
+
+    let lint_fix_apply = result(call(
+        &server,
+        14,
+        "data.lint",
+        json!({ "paths": ["notes/dirty.md"], "fix": true, "apply": true }),
+    ));
+    assert_eq!(lint_fix_apply["applied"], true);
+
+    // 7. data.rebuild.
+    let rebuilt = result(call(&server, 15, "data.rebuild", json!({})));
+    assert_eq!(rebuilt["documents"], 4);
+
+    // 8. data.summary.
+    let summary = result(call(&server, 16, "data.summary", json!({})));
+    assert_eq!(summary["documents"], 4);
+    assert_eq!(summary["freshness"]["fresh"], true);
+
+    // 9. data.doctor.
+    let doctor = result(call(&server, 17, "data.doctor", json!({})));
+    assert_eq!(doctor["healthy"], true);
+}

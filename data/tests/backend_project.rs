@@ -790,3 +790,206 @@ fn retrieve_supports_keyword_fallback_hybrid_rrf_filters_context_and_graph() {
         sem_hits[0]
     );
 }
+
+fn load_loro_doc(root: &std::path::Path, doc_uuid: &str) -> loro::LoroDoc {
+    let conn =
+        rusqlite::Connection::open(hirn_data::types::ProjectLayout::new(root).crdt_db()).unwrap();
+    let row: Option<(Vec<u8>, Option<Vec<u8>>)> = conn
+        .query_row(
+            "SELECT snapshot, pending_updates FROM crdt_docs WHERE doc_uuid = ?1",
+            [doc_uuid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok();
+    let doc = loro::LoroDoc::new();
+    if let Some((snapshot, pending)) = row {
+        doc.import(&snapshot).unwrap();
+        if let Some(bytes) = pending {
+            doc.import(&bytes).unwrap();
+        }
+    }
+    let mut stmt = conn
+        .prepare("SELECT payload FROM crdt_deltas WHERE doc_uuid = ?1 ORDER BY id ASC")
+        .unwrap();
+    let deltas = stmt
+        .query_map([doc_uuid], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap();
+    for delta in deltas {
+        doc.import(&delta.unwrap()).unwrap();
+    }
+    doc
+}
+
+fn manifest_docs(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<String, (String, std::collections::BTreeMap<String, Vec<u8>>)> {
+    let doc = load_loro_doc(root, hirn_data::types::DocId::MANIFEST);
+    let docs_map = doc.get_map("docs");
+    let mut out = std::collections::BTreeMap::new();
+    for key in docs_map.keys() {
+        let doc_id = key.to_string();
+        let Some(loro::ValueOrContainer::Container(c)) = docs_map.get(&doc_id) else {
+            continue;
+        };
+        let entry_map = c.into_map().unwrap();
+        let Some(loro::ValueOrContainer::Value(loro::LoroValue::String(path))) =
+            entry_map.get("path")
+        else {
+            continue;
+        };
+        let mut tombstones = std::collections::BTreeMap::new();
+        if let Some(loro::ValueOrContainer::Container(tc)) = entry_map.get("tombstones") {
+            let tomb_map = tc.into_map().unwrap();
+            for peer in tomb_map.keys() {
+                let peer_key = peer.to_string();
+                if let Some(loro::ValueOrContainer::Value(loro::LoroValue::Binary(bytes))) =
+                    tomb_map.get(&peer_key)
+                {
+                    tombstones.insert(peer_key, bytes.as_slice().to_vec());
+                }
+            }
+        }
+        out.insert(doc_id, (path.as_str().to_string(), tombstones));
+    }
+    out
+}
+
+fn is_tombstoned(
+    tombstones: &std::collections::BTreeMap<String, Vec<u8>>,
+    vv: &loro::VersionVector,
+) -> bool {
+    if tombstones.is_empty() {
+        return false;
+    }
+    let mut merged = loro::VersionVector::default();
+    for bytes in tombstones.values() {
+        merged.merge(&loro::VersionVector::decode(bytes).unwrap());
+    }
+    merged.includes_vv(vv)
+}
+
+fn live_doc_id_for_path(root: &std::path::Path, path: &DocPath) -> String {
+    manifest_docs(root)
+        .into_iter()
+        .find(|(doc_id, (entry_path, tombstones))| {
+            entry_path == path.as_str()
+                && !is_tombstoned(tombstones, &load_loro_doc(root, doc_id).oplog_vv())
+        })
+        .map(|(doc_id, _)| doc_id)
+        .unwrap()
+}
+
+fn crdt_doc_uuids(root: &std::path::Path) -> Vec<String> {
+    let conn =
+        rusqlite::Connection::open(hirn_data::types::ProjectLayout::new(root).crdt_db()).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT doc_uuid FROM crdt_docs WHERE doc_uuid != ?1 ORDER BY doc_uuid")
+        .unwrap();
+    stmt.query_map([hirn_data::types::DocId::MANIFEST], |row| row.get(0))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+#[test]
+fn renaming_document_preserves_doc_id_in_crdt_db() {
+    let dir = note_fixture();
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+
+    let first = DocPath::new("notes/first.md");
+    let renamed = DocPath::new("notes/renamed.md");
+    let ext_renamed = DocPath::new("notes/moved-externally.md");
+
+    let before_ids = crdt_doc_uuids(dir.path());
+    let doc_id = live_doc_id_for_path(dir.path(), &first);
+
+    // Backend rename preserves doc_uuid and updates path in __manifest__.
+    backend.rename(&first, &renamed).unwrap();
+    assert_eq!(crdt_doc_uuids(dir.path()), before_ids);
+    assert_eq!(manifest_docs(dir.path())[&doc_id].0, renamed.as_str());
+
+    // External rename (file already moved on disk) also preserves doc_uuid.
+    std::fs::rename(
+        renamed.to_fs_path(dir.path()),
+        ext_renamed.to_fs_path(dir.path()),
+    )
+    .unwrap();
+    backend.apply_external_rename(&renamed, &ext_renamed).unwrap();
+    assert_eq!(crdt_doc_uuids(dir.path()), before_ids);
+    assert_eq!(manifest_docs(dir.path())[&doc_id].0, ext_renamed.as_str());
+}
+
+#[test]
+fn deleting_document_tombstones_in_manifest_and_doctor_stays_healthy() {
+    let dir = note_fixture();
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+
+    let doc = DocPath::new("notes/second.md");
+    let doc_id = live_doc_id_for_path(dir.path(), &doc);
+    let ids_before = crdt_doc_uuids(dir.path());
+
+    backend.delete(&doc).unwrap();
+
+    // Row in crdt_docs is retained (tombstoned in __manifest__), not dropped.
+    assert_eq!(crdt_doc_uuids(dir.path()), ids_before);
+    let vv = load_loro_doc(dir.path(), &doc_id).oplog_vv();
+    assert!(is_tombstoned(&manifest_docs(dir.path())[&doc_id].1, &vv));
+
+    let doctor = backend.doctor().unwrap();
+    assert!(doctor.healthy, "expected healthy doctor, got {doctor:?}");
+    assert!(doctor.orphaned_crdt_docs.is_empty(), "{doctor:?}");
+}
+
+#[test]
+fn rebuild_tombstones_externally_deleted_file_and_doctor_stays_healthy() {
+    let dir = note_fixture();
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+
+    let doc = DocPath::new("notes/second.md");
+    let doc_id = live_doc_id_for_path(dir.path(), &doc);
+    let ids_before = crdt_doc_uuids(dir.path());
+
+    std::fs::remove_file(doc.to_fs_path(dir.path())).unwrap();
+    backend.rebuild_index().unwrap();
+
+    assert_eq!(crdt_doc_uuids(dir.path()), ids_before);
+    let vv = load_loro_doc(dir.path(), &doc_id).oplog_vv();
+    assert!(is_tombstoned(&manifest_docs(dir.path())[&doc_id].1, &vv));
+
+    let doctor = backend.doctor().unwrap();
+    assert!(doctor.healthy, "expected healthy doctor, got {doctor:?}");
+    assert!(doctor.orphaned_crdt_docs.is_empty(), "{doctor:?}");
+}
+
+#[test]
+fn doctor_flags_unreferenced_crdt_docs_row() {
+    let dir = note_fixture();
+    let mut backend = DataBackend::open(dir.path()).unwrap();
+    backend.rebuild_index().unwrap();
+
+    let bogus_id = "bogus_orphan_id1";
+    let conn =
+        rusqlite::Connection::open(hirn_data::types::ProjectLayout::new(dir.path()).crdt_db())
+            .unwrap();
+    let snap = loro::LoroDoc::new()
+        .export(loro::ExportMode::Snapshot)
+        .unwrap();
+    conn.execute(
+        "INSERT INTO crdt_docs (doc_uuid, snapshot, pending_updates, updated_at)
+         VALUES (?1, ?2, NULL, unixepoch())",
+        rusqlite::params![bogus_id, snap],
+    )
+    .unwrap();
+    drop(conn);
+
+    let doctor = backend.doctor().unwrap();
+    assert!(!doctor.healthy, "expected unhealthy doctor, got {doctor:?}");
+    assert!(
+        doctor.orphaned_crdt_docs.iter().any(|id| id == bogus_id),
+        "expected {bogus_id} in {:?}",
+        doctor.orphaned_crdt_docs
+    );
+}
