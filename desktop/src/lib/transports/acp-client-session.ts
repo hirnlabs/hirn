@@ -1,5 +1,5 @@
 import * as acp from '@agentclientprotocol/sdk';
-import type { AcpModel, ThoughtLevelConfig, AcpModeConfig } from '../types/acp';
+import type { AcpModel, ThoughtLevelConfig, AcpModeConfig, ToolCall } from '../types/acp';
 import type { ExtendedAcpStream } from './tauri-ipc-transport';
 
 export type AcpNotificationCallback = (notif: {
@@ -11,6 +11,67 @@ export interface AcpSessionResult {
   models: AcpModel[];
   thoughtLevelConfig: ThoughtLevelConfig | null;
   modeConfig: AcpModeConfig | null;
+}
+
+const IGNORED_SESSION_UPDATES = new Set([
+  'usage_update',
+  'available_commands_update',
+  'session_info_update',
+  'config_option_update',
+  'current_mode_update',
+  'plan'
+]);
+
+function mapToolStatus(raw?: string): ToolCall['status'] {
+  if (raw === 'completed' || raw === 'done' || raw === 'success') return 'completed';
+  if (raw === 'failed' || raw === 'error') return 'failed';
+  if (raw === 'pending') return 'pending';
+  return 'running';
+}
+
+function extractToolOutput(update: any): string | undefined {
+  if (Array.isArray(update?.content)) {
+    const parts = update.content
+      .map((item: any) => {
+        if (typeof item === 'string') return item;
+        if (item?.type === 'content' && typeof item.content?.text === 'string') return item.content.text;
+        if (typeof item?.text === 'string') return item.text;
+        return '';
+      })
+      .filter((part: string) => part.length > 0);
+    if (parts.length > 0) return parts.join('\n');
+  } else if (typeof update?.content === 'string' && update.content.length > 0) {
+    return update.content;
+  } else if (typeof update?.content?.text === 'string' && update.content.text.length > 0) {
+    return update.content.text;
+  }
+
+  const rawOutput = update?.rawOutput;
+  if (typeof rawOutput === 'string') return rawOutput;
+  if (rawOutput && typeof rawOutput === 'object') {
+    if (typeof rawOutput.stdout === 'string' && rawOutput.stdout.length > 0) return rawOutput.stdout;
+    if (typeof rawOutput.stderr === 'string' && rawOutput.stderr.length > 0) return rawOutput.stderr;
+    return JSON.stringify(rawOutput);
+  }
+  return undefined;
+}
+
+function normalizeToolCall(raw: any, defaultStatus: ToolCall['status']): ToolCall {
+  const status = raw?.status ? mapToolStatus(raw.status) : defaultStatus;
+  const output = extractToolOutput(raw);
+  const rawArgs = raw?.rawInput ?? raw?.arguments;
+  const toolArgs = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const errorText = typeof raw?.error === 'string' ? raw.error : status === 'failed' ? output : undefined;
+  const resultText = status !== 'failed' ? output : undefined;
+
+  return {
+    id: String(raw?.toolCallId || raw?.id || `tc-${Date.now()}`),
+    name: String(raw?.title || raw?.name || raw?._meta?.hirn?.toolCall?.toolName || 'Tool Call'),
+    arguments: toolArgs,
+    status,
+    ...(resultText !== undefined ? { result: resultText } : {}),
+    ...(errorText !== undefined ? { error: errorText } : {})
+  };
 }
 
 export class AcpClientSession {
@@ -54,7 +115,15 @@ export class AcpClientSession {
           return null;
         };
 
-        if (sUpdate === 'agent_thought_chunk' || update.thought || sUpdate === 'thought') {
+        if (sUpdate && IGNORED_SESSION_UPDATES.has(sUpdate)) {
+          return;
+        }
+
+        if (sUpdate === 'tool_call' || update.toolCall) {
+          onNotification({ type: 'tool_call', payload: normalizeToolCall(update.toolCall || update, 'running') });
+        } else if (sUpdate === 'tool_call_update') {
+          onNotification({ type: 'tool_result', payload: normalizeToolCall(update, 'running') });
+        } else if (sUpdate === 'agent_thought_chunk' || sUpdate === 'thought' || update.thought) {
           const text = extractText(update);
           if (text) onNotification({ type: 'thought', payload: text });
         } else if (
@@ -67,8 +136,6 @@ export class AcpClientSession {
         ) {
           const text = extractText(update);
           if (text) onNotification({ type: 'text', payload: text });
-        } else if (sUpdate === 'tool_call' || update.toolCall) {
-          onNotification({ type: 'tool_call', payload: update.toolCall || update });
         } else if (update.error) {
           onNotification({ type: 'error', payload: update.error });
         }

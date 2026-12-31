@@ -1,4 +1,4 @@
-import type { SessionData, ChatMessage, AgentStatus, AgentConfig, AcpModel, ErrorDetails } from '../types/acp';
+import type { SessionData, ChatMessage, AgentStatus, AgentConfig, AcpModel, ErrorDetails, ToolCall } from '../types/acp';
 import { createMockAcpStream } from '../transports/acp-transport';
 import { createTauriIpcStream } from '../transports/tauri-ipc-transport';
 import { createWebSocketAcpStream } from '../transports/websocket-transport';
@@ -10,8 +10,37 @@ export class SessionStore {
   agents = $state<AgentConfig[]>([]);
   autoStartRecording = $state(false);
   private clientSessions = new Map<string, AcpClientSession>();
+  private pendingClientSessions = new Map<string, Promise<AcpClientSession>>();
+  private activeAssistantMsgIds = new Map<string, string | null>();
+  private msgSeq = 0;
   private saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private isCreatingDraft = false;
+
+  private nextId(prefix = 'msg'): string {
+    return `${prefix}-${Date.now()}-${++this.msgSeq}`;
+  }
+
+  private getSession(sessionId: string): SessionData | undefined {
+    return this.sessions.find(s => s.id === sessionId);
+  }
+
+  private getOrCreateAssistantMessage(session: SessionData): ChatMessage {
+    const activeId = this.activeAssistantMsgIds.get(session.id);
+    if (activeId) {
+      const existing = session.messages.find(m => m.id === activeId);
+      if (existing) return existing;
+    }
+
+    const id = this.nextId('msg');
+    session.messages.push({
+      id,
+      role: 'assistant',
+      content: '',
+      timestamp: Date.now()
+    });
+    this.activeAssistantMsgIds.set(session.id, id);
+    return session.messages[session.messages.length - 1];
+  }
 
   constructor() {
     this.agents = [
@@ -192,7 +221,7 @@ export class SessionStore {
       });
     }
 
-    return newSession;
+    return this.sessions[0];
   }
 
   private async createStreamForAgent(agent: AgentConfig, onError?: (err: any) => void) {
@@ -205,128 +234,152 @@ export class SessionStore {
   }
 
   private async ensureClientSession(sessionId: string): Promise<AcpClientSession> {
-    let clientSession = this.clientSessions.get(sessionId);
-    if (clientSession) return clientSession;
+    const existing = this.clientSessions.get(sessionId);
+    if (existing) return existing;
 
-    const session = this.sessions.find(s => s.id === sessionId);
+    const pending = this.pendingClientSessions.get(sessionId);
+    if (pending) return await pending;
+
+    const initPromise = this.initClientSession(sessionId).finally(() => {
+      this.pendingClientSessions.delete(sessionId);
+    });
+    this.pendingClientSessions.set(sessionId, initPromise);
+    return await initPromise;
+  }
+
+  private async initClientSession(sessionId: string): Promise<AcpClientSession> {
+    const session = this.getSession(sessionId);
     const agent = this.agents.find(a => a.id === session?.agentId) || this.agents[0];
 
-    let currentAssistantMsg: ChatMessage | null = null;
+    const handleNotification = (notif: {
+      type: 'thought' | 'text' | 'tool_call' | 'tool_result' | 'status' | 'error';
+      payload: any;
+    }) => {
+      const liveSession = this.getSession(sessionId);
+      if (!liveSession) return;
+
+      if (notif.type === 'status') {
+        liveSession.status = notif.payload;
+        if (notif.payload === 'idle' || notif.payload === 'error') {
+          this.saveSessionToDisk(liveSession);
+        }
+      } else if (notif.type === 'error') {
+        liveSession.status = 'error';
+        const p = notif.payload;
+        const details: ErrorDetails = (typeof p === 'object' && p !== null) ? {
+          source: p.source || 'agent',
+          message: p.message || JSON.stringify(p),
+          code: p.code,
+          method: p.method,
+          command: p.command || agent.commandOrUrl,
+          pid: p.pid,
+          rawPayload: p.rawPayload,
+          suggestion: p.suggestion
+        } : {
+          source: 'agent',
+          message: String(p),
+          command: agent.commandOrUrl
+        };
+
+        liveSession.messages.push({
+          id: this.nextId('msg-err'),
+          role: 'assistant',
+          isError: true,
+          content: details.message,
+          errorDetails: details,
+          timestamp: Date.now()
+        });
+        this.activeAssistantMsgIds.set(sessionId, null);
+        this.saveSessionToDisk(liveSession);
+      } else if (notif.type === 'thought') {
+        const msg = this.getOrCreateAssistantMessage(liveSession);
+        msg.thoughts = (msg.thoughts || '') + notif.payload;
+        this.saveSessionToDisk(liveSession);
+      } else if (notif.type === 'tool_call') {
+        const msg = this.getOrCreateAssistantMessage(liveSession);
+        const incoming = notif.payload as ToolCall;
+        msg.toolCalls = msg.toolCalls || [];
+        const existingIdx = msg.toolCalls.findIndex(tc => tc.id === incoming.id);
+        if (existingIdx >= 0) {
+          const target = msg.toolCalls[existingIdx];
+          target.status = incoming.status;
+          if (!target.name || (incoming.name && incoming.name !== 'Tool Call')) {
+            target.name = incoming.name;
+          }
+          if (incoming.arguments && Object.keys(incoming.arguments).length > 0) {
+            target.arguments = incoming.arguments;
+          }
+          if (incoming.result !== undefined) target.result = incoming.result;
+          if (incoming.error !== undefined) target.error = incoming.error;
+        } else {
+          msg.toolCalls.push(incoming);
+        }
+        this.saveSessionToDisk(liveSession);
+      } else if (notif.type === 'tool_result') {
+        const msg = this.getOrCreateAssistantMessage(liveSession);
+        const incoming = notif.payload as ToolCall;
+        msg.toolCalls = msg.toolCalls || [];
+        const target = msg.toolCalls.find(tc => tc.id === incoming.id);
+        if (target) {
+          target.status = incoming.status;
+          if (!target.name && incoming.name) {
+            target.name = incoming.name;
+          }
+          if (incoming.arguments && Object.keys(incoming.arguments).length > 0) {
+            target.arguments = incoming.arguments;
+          }
+          if (incoming.result !== undefined) target.result = incoming.result;
+          if (incoming.error !== undefined) target.error = incoming.error;
+        } else {
+          msg.toolCalls.push(incoming);
+        }
+        this.saveSessionToDisk(liveSession);
+      } else if (notif.type === 'text') {
+        const msg = this.getOrCreateAssistantMessage(liveSession);
+        msg.content = (msg.content || '') + notif.payload;
+        this.saveSessionToDisk(liveSession);
+      }
+    };
 
     try {
       const stream = await this.createStreamForAgent(agent, (errDetails) => {
-        if (!session) return;
-        session.status = 'error';
-        session.messages.push({
-          id: `msg-err-${Date.now()}`,
+        const liveSession = this.getSession(sessionId);
+        if (!liveSession) return;
+        liveSession.status = 'error';
+        liveSession.messages.push({
+          id: this.nextId('msg-err'),
           role: 'assistant',
           isError: true,
           content: errDetails.message || 'Stream error encountered',
           errorDetails: errDetails,
           timestamp: Date.now()
         });
+        this.activeAssistantMsgIds.set(sessionId, null);
       });
-      clientSession = new AcpClientSession(stream);
+      const clientSession = new AcpClientSession(stream);
+      const result = await clientSession.startSession(handleNotification, this.getSession(sessionId)?.cwd);
+
+      const liveSession = this.getSession(sessionId);
+      if (liveSession && result.models.length > 0) {
+        liveSession.availableModels = result.models;
+        if (!liveSession.selectedModelId || !liveSession.availableModels.some(m => m.id === liveSession.selectedModelId)) {
+          liveSession.selectedModelId = result.models[0].id;
+        }
+      }
+      if (liveSession) {
+        liveSession.thoughtLevelConfig = result.thoughtLevelConfig;
+        liveSession.modeConfig = result.modeConfig;
+      }
+
       this.clientSessions.set(sessionId, clientSession);
-
-      const result = await clientSession.startSession((notif) => {
-        if (!session) return;
-
-        if (notif.type === 'status') {
-          session.status = notif.payload;
-          if (notif.payload === 'idle' || notif.payload === 'error') {
-            this.saveSessionToDisk(session);
-          }
-        } else if (notif.type === 'error') {
-          session.status = 'error';
-          const p = notif.payload;
-          const details: ErrorDetails = (typeof p === 'object' && p !== null) ? {
-            source: p.source || 'agent',
-            message: p.message || JSON.stringify(p),
-            code: p.code,
-            method: p.method,
-            command: p.command || agent.commandOrUrl,
-            pid: p.pid,
-            rawPayload: p.rawPayload,
-            suggestion: p.suggestion
-          } : {
-            source: 'agent',
-            message: String(p),
-            command: agent.commandOrUrl
-          };
-
-          const errMsg: ChatMessage = {
-            id: `msg-err-${Date.now()}`,
-            role: 'assistant',
-            isError: true,
-            content: details.message,
-            errorDetails: details,
-            timestamp: Date.now()
-          };
-          session.messages.push(errMsg);
-          currentAssistantMsg = null;
-          this.saveSessionToDisk(session);
-        } else if (notif.type === 'thought') {
-          if (!currentAssistantMsg) {
-            currentAssistantMsg = {
-              id: `msg-${Date.now()}`,
-              role: 'assistant',
-              content: '',
-              thoughts: notif.payload,
-              timestamp: Date.now()
-            };
-            session.messages.push(currentAssistantMsg);
-          } else {
-            currentAssistantMsg.thoughts = (currentAssistantMsg.thoughts || '') + notif.payload;
-          }
-          this.saveSessionToDisk(session);
-        } else if (notif.type === 'tool_call') {
-          if (!currentAssistantMsg) {
-            currentAssistantMsg = {
-              id: `msg-${Date.now()}`,
-              role: 'assistant',
-              content: '',
-              toolCalls: [notif.payload],
-              timestamp: Date.now()
-            };
-            session.messages.push(currentAssistantMsg);
-          } else {
-            currentAssistantMsg.toolCalls = currentAssistantMsg.toolCalls || [];
-            currentAssistantMsg.toolCalls.push(notif.payload);
-          }
-          this.saveSessionToDisk(session);
-        } else if (notif.type === 'text') {
-          if (!currentAssistantMsg) {
-            currentAssistantMsg = {
-              id: `msg-${Date.now()}`,
-              role: 'assistant',
-              content: notif.payload,
-              timestamp: Date.now()
-            };
-            session.messages.push(currentAssistantMsg);
-          } else {
-            currentAssistantMsg.content = (currentAssistantMsg.content || '') + notif.payload;
-          }
-          this.saveSessionToDisk(session);
-        }
-      }, session?.cwd);
-
-      if (session && result.models.length > 0) {
-        session.availableModels = result.models;
-        if (!session.selectedModelId || !session.availableModels.some(m => m.id === session.selectedModelId)) {
-          session.selectedModelId = result.models[0].id;
-        }
-      }
-      if (session) {
-        session.thoughtLevelConfig = result.thoughtLevelConfig;
-        session.modeConfig = result.modeConfig;
-      }
+      return clientSession;
     } catch (err: any) {
       console.warn(`[SessionStore] Connection or protocol error for agent ${agent.name}:`, err);
-      if (session) {
-        session.status = 'error';
-        session.messages.push({
-          id: `msg-err-${Date.now()}`,
+      const liveSession = this.getSession(sessionId);
+      if (liveSession) {
+        liveSession.status = 'error';
+        liveSession.messages.push({
+          id: this.nextId('msg-err'),
           role: 'assistant',
           isError: true,
           content: `Failed to establish connection with ${agent.name}: ${err?.message || err}`,
@@ -338,17 +391,18 @@ export class SessionStore {
           },
           timestamp: Date.now()
         });
+        this.activeAssistantMsgIds.set(sessionId, null);
       }
       const fallbackStream = createMockAcpStream();
-      clientSession = new AcpClientSession(fallbackStream);
-      this.clientSessions.set(sessionId, clientSession);
-      const fallbackResult = await clientSession.startSession(() => {}, session?.cwd);
-      if (session && fallbackResult.models.length > 0) {
-        session.availableModels = fallbackResult.models;
+      const fallbackSession = new AcpClientSession(fallbackStream);
+      const fallbackResult = await fallbackSession.startSession(handleNotification, this.getSession(sessionId)?.cwd);
+      const updatedSession = this.getSession(sessionId);
+      if (updatedSession && fallbackResult.models.length > 0) {
+        updatedSession.availableModels = fallbackResult.models;
       }
+      this.clientSessions.set(sessionId, fallbackSession);
+      return fallbackSession;
     }
-
-    return clientSession;
   }
 
   async setMode(sessionId: string, modeId: string) {
@@ -388,8 +442,10 @@ export class SessionStore {
 
     const agent = this.agents.find(a => a.id === session.agentId) || this.agents[0];
 
+    this.activeAssistantMsgIds.set(sessionId, null);
+
     const userMsg: ChatMessage = {
-      id: `msg-${Date.now()}`,
+      id: this.nextId('msg'),
       role: 'user',
       content: text,
       timestamp: Date.now()
@@ -406,7 +462,7 @@ export class SessionStore {
     } catch (err: any) {
       session.status = 'error';
       session.messages.push({
-        id: `msg-prompt-err-${Date.now()}`,
+        id: this.nextId('msg-prompt-err'),
         role: 'assistant',
         isError: true,
         content: `Prompt Execution Failed: ${err?.message || err}`,
@@ -419,6 +475,8 @@ export class SessionStore {
         timestamp: Date.now()
       });
       this.saveSessionToDisk(session);
+    } finally {
+      this.activeAssistantMsgIds.set(sessionId, null);
     }
   }
 }
