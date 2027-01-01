@@ -1,8 +1,18 @@
-import type { SessionData, ChatMessage, AgentStatus, AgentConfig, AcpModel, ErrorDetails, ToolCall } from '../types/acp';
+import type { SessionData, ChatMessage, AgentStatus, AgentConfig, AcpModel, AcpModeConfig, ErrorDetails, ToolCall, ToolCallUpdate, PendingPermissionRequest, ExplicitToolPermission, SessionToolsState } from '../types/acp';
 import { createMockAcpStream } from '../transports/acp-transport';
 import { createTauriIpcStream } from '../transports/tauri-ipc-transport';
 import { createWebSocketAcpStream } from '../transports/websocket-transport';
-import { AcpClientSession } from '../transports/acp-client-session';
+import { AcpClientSession, mapUiPermissionToGoose, type AcpPermissionDecision } from '../transports/acp-client-session';
+
+function createEmptyToolsState(loading = false): SessionToolsState {
+  return {
+    loading,
+    discovered: false,
+    supportsDynamicExtensions: false,
+    extensions: [],
+    lastError: null
+  };
+}
 
 export class SessionStore {
   sessions = $state<SessionData[]>([]);
@@ -11,10 +21,84 @@ export class SessionStore {
   autoStartRecording = $state(false);
   private clientSessions = new Map<string, AcpClientSession>();
   private pendingClientSessions = new Map<string, Promise<AcpClientSession>>();
+  private pendingToolsRefresh = new Map<string, Promise<void>>();
   private activeAssistantMsgIds = new Map<string, string | null>();
+  private cancellingSessionIds = new Set<string>();
+  private activeTurnTokens = new Map<string, number>();
+  private agentDefaultModes = new Map<string, AcpModeConfig>();
+  private permissionResolvers = new Map<string, (decision: AcpPermissionDecision) => void>();
+  private turnSeq = 0;
   private msgSeq = 0;
   private saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private isCreatingDraft = false;
+
+  getDefaultModeConfig(agentId: string): AcpModeConfig | null {
+    const cached = this.agentDefaultModes.get(agentId);
+    if (cached) {
+      return { ...cached, modes: cached.modes.map(m => ({ ...m })) };
+    }
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const stored = localStorage.getItem(`hirn_agent_modes_${agentId}`);
+        if (stored) {
+          const parsed: AcpModeConfig = JSON.parse(stored);
+          if (parsed && Array.isArray(parsed.modes) && parsed.modes.length > 0) {
+            this.agentDefaultModes.set(agentId, parsed);
+            return { ...parsed, modes: parsed.modes.map(m => ({ ...m })) };
+          }
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  private cacheAgentModeConfig(agentId: string, modeConfig: AcpModeConfig) {
+    const clone: AcpModeConfig = {
+      ...modeConfig,
+      modes: modeConfig.modes.map(m => ({ ...m }))
+    };
+    this.agentDefaultModes.set(agentId, clone);
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(`hirn_agent_modes_${agentId}`, JSON.stringify(clone));
+      } catch {}
+    }
+  }
+
+  private normalizeLoadedSession(data: SessionData): SessionData {
+    return {
+      ...data,
+      status: 'idle',
+      availableModels: Array.isArray(data.availableModels) ? data.availableModels : [],
+      messages: Array.isArray(data.messages) ? data.messages : [],
+      modeConfig: data.modeConfig ?? null,
+      thoughtLevelConfig: data.thoughtLevelConfig ?? null,
+      pendingPermissions: [],
+      toolsState: createEmptyToolsState()
+    };
+  }
+
+  private finalizeRunningToolCalls(session: SessionData, activeMsgId?: string | null) {
+    let targetMsg: ChatMessage | undefined;
+    if (activeMsgId) {
+      targetMsg = session.messages.find(m => m.id === activeMsgId);
+    }
+    if (!targetMsg) {
+      for (let i = session.messages.length - 1; i >= 0; i--) {
+        if (session.messages[i].role === 'assistant') {
+          targetMsg = session.messages[i];
+          break;
+        }
+      }
+    }
+    if (targetMsg?.toolCalls) {
+      for (const tc of targetMsg.toolCalls) {
+        if (tc.status === 'running' || tc.status === 'pending') {
+          tc.status = tc.error ? 'failed' : 'completed';
+        }
+      }
+    }
+  }
 
   private nextId(prefix = 'msg'): string {
     return `${prefix}-${Date.now()}-${++this.msgSeq}`;
@@ -42,6 +126,23 @@ export class SessionStore {
     return session.messages[session.messages.length - 1];
   }
 
+  private appendTextPart(msg: ChatMessage, type: 'thought' | 'text', text: string) {
+    msg.parts = msg.parts || [];
+    const last = msg.parts[msg.parts.length - 1];
+    if (last && last.type === type) {
+      last.text += text;
+    } else {
+      msg.parts.push({ type, text });
+    }
+  }
+
+  private appendToolCallPart(msg: ChatMessage, toolCallId: string) {
+    msg.parts = msg.parts || [];
+    if (!msg.parts.some(p => p.type === 'tool_call' && p.toolCallId === toolCallId)) {
+      msg.parts.push({ type: 'tool_call', toolCallId });
+    }
+  }
+
   constructor() {
     this.agents = [
       { id: 'hirn-local', name: 'Hirn Agent (Local)', description: 'ACP Orchestrator over STDIO', transportType: 'tauri-ipc', commandOrUrl: 'hirn acp', isDefault: true },
@@ -64,9 +165,7 @@ export class SessionStore {
           try {
             const data: SessionData = JSON.parse(str);
             if (data && data.id) {
-              // Ensure live session runtime states are reset to clean idle
-              data.status = 'idle';
-              loaded.push(data);
+              loaded.push(this.normalizeLoadedSession(data));
             }
           } catch {
             // Ignore corrupted session file parse errors
@@ -87,9 +186,14 @@ export class SessionStore {
           try {
             const loaded: SessionData[] = JSON.parse(stored);
             if (Array.isArray(loaded) && loaded.length > 0) {
-              this.sessions = loaded;
-              this.activeSessionId = loaded[0].id;
-              return;
+              const normalized = loaded
+                .filter(data => data && data.id)
+                .map(data => this.normalizeLoadedSession(data));
+              if (normalized.length > 0) {
+                this.sessions = normalized;
+                this.activeSessionId = normalized[0].id;
+                return;
+              }
             }
           } catch {}
         }
@@ -115,6 +219,10 @@ export class SessionStore {
         agentId: session.agentId,
         agentName: session.agentName,
         selectedModelId: session.selectedModelId,
+        availableModels: session.availableModels ?? [],
+        acpSessionId: session.acpSessionId,
+        modeConfig: session.modeConfig ?? null,
+        thoughtLevelConfig: session.thoughtLevelConfig ?? null,
         status: 'idle',
         messages: session.messages,
         cwd: session.cwd,
@@ -164,6 +272,7 @@ export class SessionStore {
     const session = this.sessions.find(s => s.id === id);
     if (session) {
       session.archived = true;
+      this.saveSessionToDisk(session);
       if (this.activeSessionId === id) {
         const remaining = this.sessions.filter(s => !s.archived && !s.isDraft);
         if (remaining.length > 0) {
@@ -180,6 +289,7 @@ export class SessionStore {
     if (session) {
       session.archived = false;
       this.activeSessionId = id;
+      this.saveSessionToDisk(session);
     }
   }
 
@@ -206,6 +316,9 @@ export class SessionStore {
       agentName: agent.name,
       selectedModelId: initialModelId,
       availableModels: [],
+      modeConfig: this.getDefaultModeConfig(agent.id),
+      pendingPermissions: [],
+      toolsState: createEmptyToolsState(),
       status: 'idle',
       messages: [],
       createdAt: Date.now(),
@@ -252,7 +365,7 @@ export class SessionStore {
     const agent = this.agents.find(a => a.id === session?.agentId) || this.agents[0];
 
     const handleNotification = (notif: {
-      type: 'thought' | 'text' | 'tool_call' | 'tool_result' | 'status' | 'error';
+      type: 'thought' | 'text' | 'tool_call' | 'tool_result' | 'status' | 'error' | 'mode_update' | 'config_update';
       payload: any;
     }) => {
       const liveSession = this.getSession(sessionId);
@@ -263,6 +376,28 @@ export class SessionStore {
         if (notif.payload === 'idle' || notif.payload === 'error') {
           this.saveSessionToDisk(liveSession);
         }
+      } else if (notif.type === 'mode_update') {
+        if (liveSession.modeConfig && notif.payload?.currentModeId) {
+          liveSession.modeConfig = { ...liveSession.modeConfig, currentModeId: notif.payload.currentModeId };
+          this.saveSessionToDisk(liveSession);
+        }
+      } else if (notif.type === 'config_update') {
+        if (notif.payload?.modeConfig) {
+          liveSession.modeConfig = notif.payload.modeConfig;
+          this.cacheAgentModeConfig(agent.id, notif.payload.modeConfig);
+        }
+        if (notif.payload?.thoughtLevelConfig !== undefined) {
+          liveSession.thoughtLevelConfig = notif.payload.thoughtLevelConfig;
+        }
+        if (Array.isArray(notif.payload?.models) && notif.payload.models.length > 0) {
+          liveSession.availableModels = notif.payload.models;
+        }
+        this.saveSessionToDisk(liveSession);
+      } else if (
+        this.cancellingSessionIds.has(sessionId) &&
+        (notif.type === 'thought' || notif.type === 'text' || notif.type === 'tool_call' || notif.type === 'tool_result')
+      ) {
+        return;
       } else if (notif.type === 'error') {
         liveSession.status = 'error';
         const p = notif.payload;
@@ -294,6 +429,7 @@ export class SessionStore {
       } else if (notif.type === 'thought') {
         const msg = this.getOrCreateAssistantMessage(liveSession);
         msg.thoughts = (msg.thoughts || '') + notif.payload;
+        this.appendTextPart(msg, 'thought', notif.payload);
         this.saveSessionToDisk(liveSession);
       } else if (notif.type === 'tool_call') {
         const msg = this.getOrCreateAssistantMessage(liveSession);
@@ -302,7 +438,10 @@ export class SessionStore {
         const existingIdx = msg.toolCalls.findIndex(tc => tc.id === incoming.id);
         if (existingIdx >= 0) {
           const target = msg.toolCalls[existingIdx];
-          target.status = incoming.status;
+          const isTerminal = target.status === 'completed' || target.status === 'failed';
+          if (!isTerminal || incoming.status === 'completed' || incoming.status === 'failed') {
+            target.status = incoming.status;
+          }
           if (!target.name || (incoming.name && incoming.name !== 'Tool Call')) {
             target.name = incoming.name;
           }
@@ -313,15 +452,22 @@ export class SessionStore {
           if (incoming.error !== undefined) target.error = incoming.error;
         } else {
           msg.toolCalls.push(incoming);
+          this.appendToolCallPart(msg, incoming.id);
         }
         this.saveSessionToDisk(liveSession);
       } else if (notif.type === 'tool_result') {
         const msg = this.getOrCreateAssistantMessage(liveSession);
-        const incoming = notif.payload as ToolCall;
+        const incoming = notif.payload as ToolCallUpdate;
         msg.toolCalls = msg.toolCalls || [];
         const target = msg.toolCalls.find(tc => tc.id === incoming.id);
         if (target) {
-          target.status = incoming.status;
+          const isTerminal = target.status === 'completed' || target.status === 'failed';
+          if (incoming.status !== undefined) {
+            const incomingIsTerminal = incoming.status === 'completed' || incoming.status === 'failed';
+            if (!isTerminal || incomingIsTerminal) {
+              target.status = incoming.status;
+            }
+          }
           if (!target.name && incoming.name) {
             target.name = incoming.name;
           }
@@ -331,15 +477,33 @@ export class SessionStore {
           if (incoming.result !== undefined) target.result = incoming.result;
           if (incoming.error !== undefined) target.error = incoming.error;
         } else {
-          msg.toolCalls.push(incoming);
+          msg.toolCalls.push({
+            id: incoming.id || this.nextId('tc'),
+            name: incoming.name || 'Tool Call',
+            arguments: incoming.arguments || {},
+            status: incoming.status || 'running',
+            ...(incoming.result !== undefined ? { result: incoming.result } : {}),
+            ...(incoming.error !== undefined ? { error: incoming.error } : {})
+          });
+          this.appendToolCallPart(msg, incoming.id);
         }
         this.saveSessionToDisk(liveSession);
       } else if (notif.type === 'text') {
         const msg = this.getOrCreateAssistantMessage(liveSession);
         msg.content = (msg.content || '') + notif.payload;
+        this.appendTextPart(msg, 'text', notif.payload);
         this.saveSessionToDisk(liveSession);
       }
     };
+
+    const connectingSession = this.getSession(sessionId);
+    if (connectingSession) {
+      connectingSession.toolsState = {
+        ...(connectingSession.toolsState ?? createEmptyToolsState()),
+        loading: true,
+        lastError: null
+      };
+    }
 
     try {
       const stream = await this.createStreamForAgent(agent, (errDetails) => {
@@ -356,10 +520,45 @@ export class SessionStore {
         });
         this.activeAssistantMsgIds.set(sessionId, null);
       });
+      const desiredModeId = this.getSession(sessionId)?.modeConfig?.currentModeId;
+      const onPermissionRequest = async (req: {
+        toolCallId: string;
+        toolName: string;
+        toolArguments: Record<string, any>;
+        options: PendingPermissionRequest['options'];
+      }): Promise<AcpPermissionDecision> => {
+        const liveSession = this.getSession(sessionId);
+        if (!liveSession || this.cancellingSessionIds.has(sessionId)) {
+          return { outcome: 'cancelled' };
+        }
+        const requestId = this.nextId('perm');
+        const pendingReq: PendingPermissionRequest = {
+          requestId,
+          sessionId,
+          ...req
+        };
+        liveSession.pendingPermissions = [...(liveSession.pendingPermissions ?? []), pendingReq];
+        liveSession.status = 'waiting_for_input';
+        return await new Promise<AcpPermissionDecision>((resolve) => {
+          this.permissionResolvers.set(requestId, resolve);
+        });
+      };
+
       const clientSession = new AcpClientSession(stream);
-      const result = await clientSession.startSession(handleNotification, this.getSession(sessionId)?.cwd);
+      const result = await clientSession.startSession(
+        handleNotification,
+        this.getSession(sessionId)?.cwd,
+        this.getSession(sessionId)?.acpSessionId,
+        onPermissionRequest
+      );
 
       const liveSession = this.getSession(sessionId);
+      if (liveSession && clientSession.sessionId) {
+        liveSession.acpSessionId = clientSession.sessionId;
+      }
+      if (liveSession && result.cwd) {
+        liveSession.cwd = result.cwd;
+      }
       if (liveSession && result.models.length > 0) {
         liveSession.availableModels = result.models;
         if (!liveSession.selectedModelId || !liveSession.availableModels.some(m => m.id === liveSession.selectedModelId)) {
@@ -368,10 +567,28 @@ export class SessionStore {
       }
       if (liveSession) {
         liveSession.thoughtLevelConfig = result.thoughtLevelConfig;
-        liveSession.modeConfig = result.modeConfig;
+        if (result.modeConfig) {
+          this.cacheAgentModeConfig(agent.id, result.modeConfig);
+          const canRestoreDesired =
+            desiredModeId &&
+            desiredModeId !== result.modeConfig.currentModeId &&
+            result.modeConfig.modes.some(m => m.id === desiredModeId);
+          if (canRestoreDesired) {
+            await clientSession.setMode(desiredModeId, result.modeConfig.configId);
+            liveSession.modeConfig = { ...result.modeConfig, currentModeId: desiredModeId };
+          } else {
+            liveSession.modeConfig = result.modeConfig;
+          }
+        } else {
+          liveSession.modeConfig = result.modeConfig;
+        }
+        if (!liveSession.isDraft) {
+          this.saveSessionToDisk(liveSession);
+        }
       }
 
       this.clientSessions.set(sessionId, clientSession);
+      void this.refreshSessionTools(sessionId);
       return clientSession;
     } catch (err: any) {
       console.warn(`[SessionStore] Connection or protocol error for agent ${agent.name}:`, err);
@@ -401,19 +618,40 @@ export class SessionStore {
         updatedSession.availableModels = fallbackResult.models;
       }
       this.clientSessions.set(sessionId, fallbackSession);
+      void this.refreshSessionTools(sessionId);
       return fallbackSession;
     }
   }
 
+  resolvePermission(sessionId: string, requestId: string, optionId?: string) {
+    const resolver = this.permissionResolvers.get(requestId);
+    this.permissionResolvers.delete(requestId);
+
+    const session = this.getSession(sessionId);
+    if (session) {
+      session.pendingPermissions = (session.pendingPermissions ?? []).filter(p => p.requestId !== requestId);
+      if (session.pendingPermissions.length === 0 && session.status === 'waiting_for_input') {
+        session.status = 'working';
+      }
+    }
+
+    if (resolver) {
+      resolver(optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' });
+    }
+  }
+
   async setMode(sessionId: string, modeId: string) {
-    const session = this.sessions.find(s => s.id === sessionId);
-    if (!session?.modeConfig) return;
+    const session = this.getSession(sessionId);
+    if (!session) return;
 
-    const clientSession = this.clientSessions.get(sessionId);
-    if (!clientSession) return;
+    const baseModeConfig = session.modeConfig ?? this.getDefaultModeConfig(session.agentId);
+    if (!baseModeConfig) return;
 
+    session.modeConfig = { ...baseModeConfig, currentModeId: modeId };
+    this.saveSessionToDisk(session);
+
+    const clientSession = await this.ensureClientSession(sessionId);
     await clientSession.setMode(modeId, session.modeConfig.configId);
-    session.modeConfig = { ...session.modeConfig, currentModeId: modeId };
   }
 
   async setThinkingLevel(sessionId: string, value: string) {
@@ -427,9 +665,157 @@ export class SessionStore {
     session.thoughtLevelConfig = { ...session.thoughtLevelConfig, currentValue: value };
   }
 
+  async refreshSessionTools(sessionId: string, connectIfNeeded = false): Promise<void> {
+    const liveSession = this.getSession(sessionId);
+    if (!liveSession) return;
+
+    if (!this.clientSessions.get(sessionId)) {
+      if (!connectIfNeeded) return;
+      liveSession.toolsState = {
+        ...(liveSession.toolsState ?? createEmptyToolsState()),
+        loading: true,
+        lastError: null
+      };
+      await this.ensureClientSession(sessionId);
+      const pendingAfterConnect = this.pendingToolsRefresh.get(sessionId);
+      if (pendingAfterConnect) {
+        return await pendingAfterConnect;
+      }
+      if (this.getSession(sessionId)?.toolsState?.discovered) {
+        return;
+      }
+    }
+
+    const existingPending = this.pendingToolsRefresh.get(sessionId);
+    if (existingPending) {
+      return await existingPending;
+    }
+
+    const clientSession = this.clientSessions.get(sessionId);
+    if (!clientSession) return;
+
+    const refreshPromise = (async () => {
+      const activeSession = this.getSession(sessionId);
+      if (!activeSession) return;
+
+      activeSession.toolsState = {
+        ...(activeSession.toolsState ?? createEmptyToolsState()),
+        loading: true,
+        lastError: null
+      };
+
+      const nextState = await clientSession.fetchToolsState();
+      const current = this.getSession(sessionId);
+      if (current) {
+        current.toolsState = nextState;
+      }
+    })().finally(() => {
+      this.pendingToolsRefresh.delete(sessionId);
+    });
+
+    this.pendingToolsRefresh.set(sessionId, refreshPromise);
+    return await refreshPromise;
+  }
+
+  async toggleSessionExtension(sessionId: string, extId: string, enable: boolean): Promise<void> {
+    const liveSession = this.getSession(sessionId);
+    const ext = liveSession?.toolsState?.extensions.find(e => e.id === extId);
+    if (!liveSession || !ext || !liveSession.toolsState?.supportsDynamicExtensions) return;
+    if (enable && !ext.rawConfig) return;
+
+    const extName = ext.name;
+    const rawConfig = ext.rawConfig;
+    ext.loadError = undefined;
+    liveSession.toolsState.lastError = null;
+
+    const clientSession = await this.ensureClientSession(sessionId);
+    try {
+      if (enable) {
+        await clientSession.addSessionExtension(rawConfig!);
+      } else {
+        await clientSession.removeSessionExtension(extName);
+      }
+      await this.refreshSessionTools(sessionId);
+    } catch (err: any) {
+      const current = this.getSession(sessionId);
+      const targetExt = current?.toolsState?.extensions.find(e => e.id === extId);
+      const msg = err?.message || String(err);
+      if (targetExt) {
+        targetExt.loadError = msg;
+      }
+      if (current?.toolsState) {
+        current.toolsState.lastError = msg;
+      }
+    }
+  }
+
+  async setToolPermissions(sessionId: string, toolNames: string[], permission: ExplicitToolPermission): Promise<void> {
+    const uniqueNames = [...new Set(toolNames.filter(Boolean))];
+    const liveSession = this.getSession(sessionId);
+    if (uniqueNames.length === 0 || !liveSession?.toolsState?.supportsDynamicExtensions) return;
+
+    const nameSet = new Set(uniqueNames);
+    for (const ext of liveSession.toolsState.extensions) {
+      for (const tool of ext.tools) {
+        if (nameSet.has(tool.name)) {
+          tool.permission = permission;
+        }
+      }
+    }
+    liveSession.toolsState.lastError = null;
+
+    const clientSession = await this.ensureClientSession(sessionId);
+    try {
+      await clientSession.setToolPermissions(
+        uniqueNames.map(toolName => ({ toolName, permission: mapUiPermissionToGoose(permission) }))
+      );
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      const current = this.getSession(sessionId);
+      if (current?.toolsState) {
+        current.toolsState.lastError = msg;
+      }
+      await this.refreshSessionTools(sessionId);
+      const after = this.getSession(sessionId);
+      if (after?.toolsState) {
+        after.toolsState.lastError = msg;
+      }
+    }
+  }
+
+  async stopSession(sessionId: string): Promise<void> {
+    const session = this.getSession(sessionId);
+    if (!session || (session.status !== 'working' && session.status !== 'waiting_for_input')) return;
+
+    this.cancellingSessionIds.add(sessionId);
+    this.activeTurnTokens.set(sessionId, ++this.turnSeq);
+
+    const pending = session.pendingPermissions ?? [];
+    for (const req of pending) {
+      const resolver = this.permissionResolvers.get(req.requestId);
+      this.permissionResolvers.delete(req.requestId);
+      resolver?.({ outcome: 'cancelled' });
+    }
+    session.pendingPermissions = [];
+
+    this.finalizeRunningToolCalls(session, this.activeAssistantMsgIds.get(sessionId));
+    this.activeAssistantMsgIds.set(sessionId, null);
+    session.status = 'idle';
+    this.saveSessionToDisk(session);
+
+    const clientSession = this.clientSessions.get(sessionId);
+    if (clientSession) {
+      try {
+        await clientSession.cancelPrompt();
+      } catch (err) {
+        console.warn('[SessionStore] Failed to cancel ACP prompt:', err);
+      }
+    }
+  }
+
   async sendMessage(sessionId: string, text: string) {
     const session = this.sessions.find(s => s.id === sessionId);
-    if (!session) return;
+    if (!session || session.status === 'working' || session.status === 'waiting_for_input') return;
 
     // Promote volatile draft session to permanent session in sidebar on first prompt
     if (session.isDraft) {
@@ -442,6 +828,9 @@ export class SessionStore {
 
     const agent = this.agents.find(a => a.id === session.agentId) || this.agents[0];
 
+    this.cancellingSessionIds.delete(sessionId);
+    const turnToken = ++this.turnSeq;
+    this.activeTurnTokens.set(sessionId, turnToken);
     this.activeAssistantMsgIds.set(sessionId, null);
 
     const userMsg: ChatMessage = {
@@ -456,10 +845,19 @@ export class SessionStore {
 
     try {
       const clientSession = await this.ensureClientSession(sessionId);
+      if (this.activeTurnTokens.get(sessionId) !== turnToken || this.cancellingSessionIds.has(sessionId)) {
+        return;
+      }
       await clientSession.sendPrompt(text, session.selectedModelId);
-      session.status = 'idle';
-      this.saveSessionToDisk(session);
+      if (this.activeTurnTokens.get(sessionId) === turnToken) {
+        this.finalizeRunningToolCalls(session, this.activeAssistantMsgIds.get(sessionId));
+        session.status = 'idle';
+        this.saveSessionToDisk(session);
+      }
     } catch (err: any) {
+      if (this.activeTurnTokens.get(sessionId) !== turnToken || this.cancellingSessionIds.has(sessionId)) {
+        return;
+      }
       session.status = 'error';
       session.messages.push({
         id: this.nextId('msg-prompt-err'),
@@ -476,7 +874,10 @@ export class SessionStore {
       });
       this.saveSessionToDisk(session);
     } finally {
-      this.activeAssistantMsgIds.set(sessionId, null);
+      if (this.activeTurnTokens.get(sessionId) === turnToken) {
+        this.activeAssistantMsgIds.set(sessionId, null);
+        this.cancellingSessionIds.delete(sessionId);
+      }
     }
   }
 }

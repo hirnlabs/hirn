@@ -27,6 +27,57 @@ export interface AcpModeConfig {
   modes: { id: string; name: string; description?: string }[];
 }
 
+export interface PermissionOption {
+  optionId: string;
+  name: string;
+  kind?: string;
+}
+
+export type ToolPermissionLevel = 'default' | 'allow' | 'ask' | 'off';
+export type ExplicitToolPermission = 'allow' | 'ask' | 'off';
+export type ParentPermissionState = ToolPermissionLevel | 'per_tool';
+export type GooseToolPermission = 'always_allow' | 'ask_before' | 'never_allow';
+export type ExtensionCategory = 'builtin' | 'platform' | 'mcp';
+
+export interface AcpToolItem {
+  name: string;
+  displayName: string;
+  description?: string;
+  extensionName: string;
+  permission: ToolPermissionLevel;
+}
+
+export interface AcpExtensionItem {
+  id: string;
+  configKey?: string;
+  name: string;
+  displayName: string;
+  description?: string;
+  category: ExtensionCategory;
+  activeInSession: boolean;
+  enabledInConfig: boolean;
+  rawConfig?: Record<string, unknown>;
+  tools: AcpToolItem[];
+  loadError?: string;
+}
+
+export interface SessionToolsState {
+  loading: boolean;
+  discovered: boolean;
+  supportsDynamicExtensions: boolean;
+  extensions: AcpExtensionItem[];
+  lastError?: string | null;
+}
+
+export interface PendingPermissionRequest {
+  requestId: string;
+  sessionId: string;
+  toolCallId: string;
+  toolName: string;
+  toolArguments: Record<string, any>;
+  options: PermissionOption[];
+}
+
 export interface ToolCall {
   id: string;
   name: string;
@@ -35,6 +86,20 @@ export interface ToolCall {
   result?: string;
   error?: string;
 }
+
+export interface ToolCallUpdate {
+  id: string;
+  name?: string;
+  arguments?: Record<string, any>;
+  status?: ToolCall['status'];
+  result?: string;
+  error?: string;
+}
+
+export type MessagePart =
+  | { type: 'thought'; text: string }
+  | { type: 'text'; text: string }
+  | { type: 'tool_call'; toolCallId: string };
 
 export interface ErrorDetails {
   source: 'stdio' | 'jsonrpc' | 'ipc' | 'connection' | 'agent';
@@ -53,6 +118,7 @@ export interface ChatMessage {
   content: string;
   thoughts?: string;
   toolCalls?: ToolCall[];
+  parts?: MessagePart[];
   timestamp: number;
   tokensPerSec?: number;
   latencyMs?: number;
@@ -85,8 +151,14 @@ export interface SessionData {
   archived?: boolean;
   isDraft?: boolean;
   cwd?: string;
+  /** Underlying ACP agent session ID for resuming via session/load */
+  acpSessionId?: string;
   /** Populated from ACP configOptions with category 'thought_level'. Null = agent doesn't support it. */
   thoughtLevelConfig?: ThoughtLevelConfig | null;
   /** Populated from ACP session modes or configOptions with category 'mode'. Null = agent doesn't support it. */
   modeConfig?: AcpModeConfig | null;
+  /** Active interactive permission prompts awaiting user approval (in-memory only). */
+  pendingPermissions?: PendingPermissionRequest[];
+  /** Discovered extensions, tools, and permissions for the active session (in-memory only, not persisted to disk). */
+  toolsState?: SessionToolsState;
 }
