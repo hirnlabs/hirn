@@ -1,12 +1,22 @@
 <script lang="ts">
   import * as Kbd from './ui/kbd';
   import { keybindingStore } from '../stores/keybindings.svelte';
-  import { ModeConfigStore } from '../stores/mode-config.svelte';
   import { onMount } from 'svelte';
   import type { SessionStore } from '../stores/session.svelte';
-  import type { AcpModel } from '../types/acp';
+  import type {
+    AcpModel,
+    ChatMessage,
+    ToolCall,
+    AcpExtensionItem,
+    ExplicitToolPermission,
+    ParentPermissionState
+  } from '../types/acp';
   import ToolExecutionCard from './ToolExecutionCard.svelte';
+  import MarkdownContent from './MarkdownContent.svelte';
+  import UserMessageContent from './UserMessageContent.svelte';
+  import PermissionRequestCard from './PermissionRequestCard.svelte';
   import ErrorCard from './ErrorCard.svelte';
+  import { resolveAttachmentPath } from '../utils/attachments';
   import * as InputGroup from './ui/input-group';
   import * as DropdownMenu from './ui/dropdown-menu';
   import * as Select from './ui/select';
@@ -25,6 +35,7 @@
     Wrench,
     Sparkles,
     Play,
+    Square,
     Plus as IconPlus,
     ArrowUp as ArrowUpIcon,
     CornerDownLeft,
@@ -50,11 +61,13 @@
     ChevronRight,
     Zap,
     ShieldCheck,
-    MessageSquare
+    MessageSquare,
+    Plug,
+    Loader2,
+    AlertCircle
   } from '@lucide/svelte';
 
   let { store }: { store: SessionStore } = $props();
-  let modeStore = $derived(new ModeConfigStore(store));
   let promptText = $state('');
 
   const recentApps = [
@@ -136,6 +149,17 @@
   let searchQuery = $state('');
   let toolsSearchQuery = $state('');
   let editorRef = $state<HTMLDivElement | null>(null);
+  let savedEditorRange: Range | null = null;
+
+  function saveEditorSelection() {
+    if (!editorRef) return;
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    if (editorRef.contains(range.commonAncestorContainer)) {
+      savedEditorRange = range.cloneRange();
+    }
+  }
 
   function getEditableText(container: HTMLElement | null): string {
     if (!container) return '';
@@ -145,14 +169,21 @@
         result += node.textContent;
       } else if (node.nodeType === Node.ELEMENT_NODE) {
         const el = node as HTMLElement;
-        if (el.hasAttribute('data-command')) {
+        if (el.hasAttribute('data-attachment')) {
+          result += el.getAttribute('data-attachment');
+        } else if (el.hasAttribute('data-command')) {
           result += el.getAttribute('data-command');
         } else if (el.hasAttribute('data-mention')) {
           result += el.getAttribute('data-mention');
         } else if (el.tagName === 'BR') {
           result += '\n';
+        } else if (el.tagName === 'DIV' || el.tagName === 'P') {
+          if (result.length > 0 && !result.endsWith('\n')) {
+            result += '\n';
+          }
+          result += getEditableText(el);
         } else {
-          result += el.innerText;
+          result += getEditableText(el);
         }
       }
     }
@@ -201,49 +232,110 @@
 
   function handleEditorInput() {
     promptText = getEditableText(editorRef);
+    saveEditorSelection();
     checkAutocompleteTrigger();
   }
 
-  function insertChipNode(type: 'command' | 'mention', text: string) {
+  function createAttachmentSvg(isFolder: boolean): SVGSVGElement {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('class', 'size-3 shrink-0 text-muted-foreground');
+
+    if (isFolder) {
+      const path = document.createElementNS(svgNS, 'path');
+      path.setAttribute('d', 'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z');
+      svg.appendChild(path);
+    } else {
+      const p1 = document.createElementNS(svgNS, 'path');
+      p1.setAttribute('d', 'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z');
+      const p2 = document.createElementNS(svgNS, 'path');
+      p2.setAttribute('d', 'M14 2v4a2 2 0 0 0 2 2h4');
+      svg.appendChild(p1);
+      svg.appendChild(p2);
+    }
+    return svg;
+  }
+
+  function insertChipNode(
+    type: 'command' | 'mention' | 'file' | 'folder',
+    labelText: string,
+    serializedValue?: string,
+    tooltip?: string
+  ) {
     if (!editorRef) return;
-    const textBeforeCursor = getTextBeforeCursorInEditable();
-    const match = type === 'command'
-      ? textBeforeCursor.match(/\/([a-zA-Z0-9_-]*)$/)
-      : textBeforeCursor.match(/@([a-zA-Z0-9_./-]*)$/);
-    const replaceLen = match ? match[0].length : 0;
+    editorRef.focus();
 
     const sel = window.getSelection();
-    if (!sel || !sel.rangeCount) return;
-    const range = sel.getRangeAt(0);
+    if (!sel) return;
 
-    if (replaceLen > 0 && range.startContainer.nodeType === Node.TEXT_NODE) {
-      const textNode = range.startContainer as Text;
-      const offset = range.startOffset;
-      const start = Math.max(0, offset - replaceLen);
-      textNode.deleteData(start, replaceLen);
-      range.setStart(textNode, start);
-      range.collapse(true);
+    let range: Range;
+    if (sel.rangeCount > 0 && editorRef.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      range = sel.getRangeAt(0);
+    } else if (savedEditorRange && editorRef.contains(savedEditorRange.commonAncestorContainer)) {
+      range = savedEditorRange.cloneRange();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else {
+      range = document.createRange();
+      range.selectNodeContents(editorRef);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+
+    if (type === 'command' || type === 'mention') {
+      const textBeforeCursor = getTextBeforeCursorInEditable();
+      const match = type === 'command'
+        ? textBeforeCursor.match(/\/([a-zA-Z0-9_-]*)$/)
+        : textBeforeCursor.match(/@([a-zA-Z0-9_./-]*)$/);
+      const replaceLen = match ? match[0].length : 0;
+
+      if (replaceLen > 0 && range.startContainer.nodeType === Node.TEXT_NODE) {
+        const textNode = range.startContainer as Text;
+        const offset = range.startOffset;
+        const start = Math.max(0, offset - replaceLen);
+        textNode.deleteData(start, replaceLen);
+        range.setStart(textNode, start);
+        range.collapse(true);
+      }
     }
 
     const span = document.createElement('span');
     span.contentEditable = 'false';
-    span.className = type === 'command'
-      ? 'inline-flex items-center gap-0.5 bg-primary/15 text-primary rounded px-1.5 py-0.5 text-xs font-mono font-semibold mx-0.5 select-none align-baseline'
-      : 'inline-flex items-center gap-0.5 bg-primary/15 text-primary rounded px-1.5 py-0.5 text-xs font-mono font-semibold mx-0.5 select-none align-baseline';
-    span.setAttribute(type === 'command' ? 'data-command' : 'data-mention', text);
+
+    if (type === 'file' || type === 'folder') {
+      span.className = 'inline-flex items-center gap-1 bg-muted border border-border text-foreground rounded-md px-1.5 py-0.5 text-xs font-mono font-medium mx-0.5 select-none align-baseline max-w-[280px]';
+      span.setAttribute('data-attachment', serializedValue || labelText);
+      if (tooltip) span.title = tooltip;
+      span.appendChild(createAttachmentSvg(type === 'folder'));
+    } else {
+      span.className = 'inline-flex items-center gap-0.5 bg-primary/15 text-primary rounded px-1.5 py-0.5 text-xs font-mono font-semibold mx-0.5 select-none align-baseline';
+      span.setAttribute(type === 'command' ? 'data-command' : 'data-mention', serializedValue || labelText);
+    }
 
     const label = document.createElement('span');
-    label.textContent = text;
+    label.className = type === 'file' || type === 'folder' ? 'truncate' : '';
+    label.textContent = labelText;
 
     const closeBtn = document.createElement('span');
     closeBtn.textContent = '×';
-    closeBtn.className = 'cursor-pointer opacity-60 hover:opacity-100 ml-0.5 text-[10px] leading-none';
+    closeBtn.className = 'cursor-pointer opacity-60 hover:opacity-100 ml-0.5 text-[10px] leading-none shrink-0';
     closeBtn.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      span.nextSibling?.remove(); // remove trailing space
+      const next = span.nextSibling;
+      if (next && next.nodeType === Node.TEXT_NODE && next.textContent === '\u00A0') {
+        next.remove();
+      }
       span.remove();
       promptText = getEditableText(editorRef);
+      saveEditorSelection();
     });
 
     span.appendChild(label);
@@ -258,6 +350,7 @@
     range.setEndAfter(space);
     sel.removeAllRanges();
     sel.addRange(range);
+    savedEditorRange = range.cloneRange();
 
     promptText = getEditableText(editorRef);
     isSlashMenuOpen = false;
@@ -269,7 +362,7 @@
   }
 
   function selectFileMention(file: typeof fileMentions[0]) {
-    insertChipNode('mention', `@${file.name}`);
+    insertChipNode('mention', `@${file.path}`);
   }
 
   // Voice Input & Recording State
@@ -459,34 +552,35 @@
   // File & Folder Attachments State
   let fileInputRef = $state<HTMLInputElement | null>(null);
   let folderInputRef = $state<HTMLInputElement | null>(null);
-  let attachedFiles = $state<{ name: string; path: string; isFolder?: boolean }[]>([]);
 
   let activeSession = $derived(store.activeSession);
 
   // Local Storage Persistence for Favorites and Selected Model
   let favoriteModelIds = $state<string[]>(loadFavorites());
 
-  // 3-State & 4-State Permission Control System
-  export type PermissionState = 'off' | 'ask' | 'allow';
-  export type ParentPermissionState = PermissionState | 'per_tool';
+  // Live ACP Extensions, Tools & Permissions backed by activeSession.toolsState
+  let toolsState = $derived(activeSession?.toolsState ?? null);
+  let extensions = $derived(toolsState?.extensions ?? []);
+  let togglingExtIds = $state<Record<string, boolean>>({});
+  let expandedExtIds = $state<Record<string, boolean>>({});
+  let highlightedExtId = $state<string | null>(null);
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 
-  interface SubToolItem {
-    id: string;
-    name: string;
-    permission: PermissionState;
+  function getExtensionDomId(extId: string): string {
+    return 'tool-ext-' + extId.replace(/[^a-zA-Z0-9_-]/g, '-');
   }
 
-  interface ExtensionItem {
-    id: string;
-    name: string;
-    icon: string;
-    section: 'Built-In Tools' | 'Apps' | 'Skills' | 'Recipes';
-    permission: ParentPermissionState;
-    tools?: SubToolItem[];
+  function ensureToolsLoaded() {
+    if (activeSession && !toolsState?.discovered && !toolsState?.loading) {
+      store.refreshSessionTools(activeSession.id, true);
+    }
   }
 
-  let extensions = $state<ExtensionItem[]>(loadExtensions());
-  let selectedExtForTools = $state<ExtensionItem | null>(null);
+  $effect(() => {
+    if ((isToolsMenuOpen || isSettingsPanelOpen) && activeSession && !toolsState?.discovered && !toolsState?.loading) {
+      store.refreshSessionTools(activeSession.id, true);
+    }
+  });
 
   function loadFavorites(): string[] {
     try {
@@ -497,92 +591,52 @@
     }
   }
 
-  function loadExtensions(): ExtensionItem[] {
-    const defaults: ExtensionItem[] = [
-      // Apps Section
-      { id: 'ext-apps', name: 'Apps', icon: '📦', section: 'Apps', permission: 'allow', tools: [{ id: 'app_sandbox', name: 'App Sandbox', permission: 'allow' }] },
-      { id: 'ext-dev', name: 'Developer', icon: '⚡', section: 'Apps', permission: 'per_tool', tools: [{ id: 'read_file', name: 'Read File', permission: 'allow' }, { id: 'write_file', name: 'Write File', permission: 'ask' }, { id: 'run_cmd', name: 'Run Command', permission: 'ask' }] },
-      { id: 'ext-mgr', name: 'Extension Manager', icon: '🧩', section: 'Apps', permission: 'allow' },
-      { id: 'ext-todo', name: 'Todo', icon: '☑️', section: 'Apps', permission: 'allow', tools: [{ id: 'manage_task', name: 'Manage Task', permission: 'allow' }] },
-      { id: 'ext-visualiser', name: 'Autovisualiser', icon: '🎨', section: 'Apps', permission: 'allow', tools: [{ id: 'generate_image', name: 'Generate Image', permission: 'allow' }] },
+  function deriveParentPermission(ext: AcpExtensionItem): ParentPermissionState {
+    if (!ext.tools || ext.tools.length === 0) return 'default';
+    const first = ext.tools[0].permission;
+    if (ext.tools.every(t => t.permission === first)) return first;
+    return 'per_tool';
+  }
 
-      // Skills Section
-      { id: 'ext-analyze', name: 'Analyze', icon: '🔍', section: 'Skills', permission: 'allow', tools: [{ id: 'grep_search', name: 'Grep Search', permission: 'allow' }, { id: 'code_survey', name: 'Code Survey', permission: 'allow' }] },
-      { id: 'ext-skills', name: 'Skills', icon: '🎯', section: 'Skills', permission: 'allow', tools: [{ id: 'linear_mcp', name: 'Linear MCP', permission: 'allow' }] },
+  function getExtensionIcon(ext: AcpExtensionItem) {
+    if (ext.category === 'mcp') return Plug;
+    const lower = ext.name.toLowerCase();
+    if (lower.includes('developer')) return Terminal;
+    if (lower.includes('autovisual')) return Sparkles;
+    if (lower.includes('apps')) return Layers;
+    if (lower.includes('code_execution') || lower.includes('analyze')) return Code;
+    if (lower.includes('summon')) return Bot;
+    return Wrench;
+  }
 
-      // Recipes Section
-      { id: 'ext-summon', name: 'Summon', icon: '🔮', section: 'Recipes', permission: 'ask', tools: [{ id: 'subagent', name: 'Subagent Dispatch', permission: 'ask' }] },
-      { id: 'ext-tom', name: 'Tom', icon: '👤', section: 'Recipes', permission: 'allow' },
-      { id: 'ext-tutorial', name: 'Tutorial', icon: '📚', section: 'Recipes', permission: 'allow' },
-
-      // Built-In Tools Section
-      { id: 'ext-builtin-read', name: 'Read File', icon: '📄', section: 'Built-In Tools', permission: 'allow' },
-      { id: 'ext-builtin-write', name: 'Write File', icon: '✏️', section: 'Built-In Tools', permission: 'ask' },
-      { id: 'ext-builtin-cmd', name: 'Run Command', icon: '🐚', section: 'Built-In Tools', permission: 'ask' },
-      { id: 'ext-builtin-search', name: 'Web Search', icon: '🌐', section: 'Built-In Tools', permission: 'allow' },
-      { id: 'ext-builtin-agent', name: 'Subagent Manager', icon: '🤖', section: 'Built-In Tools', permission: 'ask' }
-    ];
-
+  async function handleToggleExtension(ext: AcpExtensionItem) {
+    if (!activeSession || !toolsState?.supportsDynamicExtensions || !ext.rawConfig || togglingExtIds[ext.id]) {
+      return;
+    }
+    togglingExtIds[ext.id] = true;
     try {
-      const stored = localStorage.getItem('hirn_session_extensions_v2');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0 && parsed.every(item => item.permission)) {
-          return parsed;
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to load extensions from localStorage', e);
-    }
-    return defaults;
-  }
-
-  function saveExtensions() {
-    try {
-      localStorage.setItem('hirn_session_extensions_v2', JSON.stringify(extensions));
-    } catch (e) {
-      console.warn('Failed to save extensions to localStorage', e);
+      await store.toggleSessionExtension(activeSession.id, ext.id, !ext.activeInSession);
+    } finally {
+      togglingExtIds[ext.id] = false;
     }
   }
 
-  function setParentPermission(extId: string, perm: ParentPermissionState) {
-    const ext = extensions.find(e => e.id === extId);
-    if (!ext) return;
-
-    ext.permission = perm;
-
-    if (perm !== 'per_tool' && ext.tools) {
-      ext.tools.forEach(t => t.permission = perm as PermissionState);
-    } else if (perm === 'per_tool' && ext.tools && ext.tools.length > 0) {
-      selectedExtForTools = ext;
+  async function handleParentPermissionChange(ext: AcpExtensionItem, value: string) {
+    if (value === 'per_tool') {
+      expandedExtIds[ext.id] = true;
+      return;
     }
-
-    saveExtensions();
+    if (!activeSession || (value !== 'allow' && value !== 'ask' && value !== 'off')) return;
+    await store.setToolPermissions(
+      activeSession.id,
+      ext.tools.map(t => t.name),
+      value as ExplicitToolPermission
+    );
   }
 
-  function setToolPermission(extId: string, toolId: string, perm: PermissionState) {
-    const ext = extensions.find(e => e.id === extId);
-    if (!ext || !ext.tools) return;
-
-    const tool = ext.tools.find(t => t.id === toolId);
-    if (!tool) return;
-
-    tool.permission = perm;
-
-    const allSame = ext.tools.every(t => t.permission === tool.permission);
-    if (allSame) {
-      ext.permission = tool.permission;
-    } else {
-      ext.permission = 'per_tool';
-    }
-
-    saveExtensions();
-  }
-
-  function handleExtensionRowClick(ext: ExtensionItem) {
-    if (ext.tools && ext.tools.length > 0) {
-      selectedExtForTools = selectedExtForTools?.id === ext.id ? null : ext;
-    }
+  async function handleSubToolPermissionChange(toolName: string, value: string) {
+    if (!activeSession || (value !== 'allow' && value !== 'ask' && value !== 'off')) return;
+    await store.setToolPermissions(activeSession.id, [toolName], value as ExplicitToolPermission);
   }
 
   function togglePopover(name: 'model' | 'mode' | 'tools' | 'attach', e?: Event) {
@@ -591,20 +645,35 @@
     isModeMenuOpen = name === 'mode' ? !isModeMenuOpen : false;
     isToolsMenuOpen = name === 'tools' ? !isToolsMenuOpen : false;
     isAttachMenuOpen = name === 'attach' ? !isAttachMenuOpen : false;
+    if (name === 'tools' && isToolsMenuOpen) {
+      ensureToolsLoaded();
+    }
   }
 
-  function openToolsSettings(e?: Event) {
+  function openToolsSettings(e?: Event, targetExt?: AcpExtensionItem) {
     if (e) e.stopPropagation();
     isModelMenuOpen = false;
     isModeMenuOpen = false;
     isToolsMenuOpen = false;
     isAttachMenuOpen = false;
     isSettingsPanelOpen = true;
+    ensureToolsLoaded();
+
+    if (targetExt) {
+      expandedExtIds[targetExt.id] = true;
+      highlightedExtId = targetExt.id;
+      if (highlightTimer) clearTimeout(highlightTimer);
+      highlightTimer = setTimeout(() => {
+        highlightedExtId = null;
+        highlightTimer = null;
+      }, 1600);
+    }
 
     setTimeout(() => {
-      const target = document.getElementById('tools-permissions-section');
+      const target = (targetExt ? document.getElementById(getExtensionDomId(targetExt.id)) : null)
+        ?? document.getElementById('tools-permissions-section');
       if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        target.scrollIntoView({ behavior: 'smooth', block: targetExt ? 'center' : 'start' });
       }
     }, 80);
   }
@@ -614,25 +683,51 @@
     togglePopover('attach', e);
   }
 
-  function handleAttachFiles() {
-    isAttachMenuOpen = false;
-    fileInputRef?.click();
+  function insertResolvedAttachment(rawPath: string, isFolder: boolean) {
+    const resolved = resolveAttachmentPath(rawPath, activeSession?.cwd || 'C:\\dev\\hirn', isFolder);
+    insertChipNode(isFolder ? 'folder' : 'file', resolved.label, resolved.token, resolved.fullPath);
   }
 
-  function handleAttachFolder() {
+  async function pickNativePaths(isFolder: boolean) {
     isAttachMenuOpen = false;
-    folderInputRef?.click();
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const selected = await open({
+        multiple: true,
+        directory: isFolder,
+        defaultPath: activeSession?.cwd
+      });
+      if (!selected) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      for (const p of paths) {
+        if (typeof p === 'string' && p.trim()) {
+          insertResolvedAttachment(p, isFolder);
+        }
+      }
+    } catch {
+      if (isFolder) {
+        folderInputRef?.click();
+      } else {
+        fileInputRef?.click();
+      }
+    }
+  }
+
+  async function handleAttachFiles() {
+    await pickNativePaths(false);
+  }
+
+  async function handleAttachFolder() {
+    await pickNativePaths(true);
   }
 
   function handleFileInputChange(e: Event) {
     const target = e.target as HTMLInputElement;
     if (target.files) {
-      const files = Array.from(target.files).map(f => ({
-        name: f.name,
-        path: f.name,
-        isFolder: false
-      }));
-      attachedFiles = [...attachedFiles, ...files];
+      for (const f of Array.from(target.files)) {
+        insertResolvedAttachment(f.name, false);
+      }
+      target.value = '';
     }
   }
 
@@ -641,49 +736,48 @@
     if (target.files && target.files.length > 0) {
       const firstFile = target.files[0];
       const folderName = firstFile.webkitRelativePath.split('/')[0] || firstFile.name;
-      attachedFiles = [...attachedFiles, {
-        name: folderName,
-        path: folderName,
-        isFolder: true
-      }];
+      insertResolvedAttachment(folderName, true);
+      target.value = '';
     }
-  }
-
-  function removeFile(index: number) {
-    attachedFiles = attachedFiles.filter((_, i) => i !== index);
   }
 
   let totalActiveToolsCount = $derived(() => {
-    let count = 0;
-    for (const ext of extensions) {
-      if (ext.tools && ext.tools.length > 0) {
-        count += ext.tools.filter(t => t.permission !== 'off').length;
-      } else if (ext.permission !== 'off') {
-        count += 1;
-      }
+    const active = extensions.filter(e => e.activeInSession);
+    const sum = active.reduce(
+      (acc, ext) => acc + ext.tools.filter(t => t.permission !== 'off').length,
+      0
+    );
+    if (sum === 0 && active.length > 0 && active.every(ext => ext.tools.length === 0)) {
+      return active.length;
     }
-    return count;
+    return sum;
   });
 
   let filteredExtensions = $derived(() => {
     const query = toolsSearchQuery.trim().toLowerCase();
     if (!query) return extensions;
     return extensions.filter(e =>
+      e.displayName.toLowerCase().includes(query) ||
       e.name.toLowerCase().includes(query) ||
-      (e.tools && e.tools.some(t => t.name.toLowerCase().includes(query)))
+      (e.description ?? '').toLowerCase().includes(query) ||
+      e.tools.some(t =>
+        t.name.toLowerCase().includes(query) ||
+        t.displayName.toLowerCase().includes(query)
+      )
     );
   });
 
-  let groupedExtensions = $derived(() => {
-    const all = filteredExtensions();
-    const sections: { header: string; items: ExtensionItem[] }[] = [
-      { header: 'Apps', items: all.filter(e => e.section === 'Apps') },
-      { header: 'Skills', items: all.filter(e => e.section === 'Skills') },
-      { header: 'Recipes', items: all.filter(e => e.section === 'Recipes') },
-      { header: 'Built-In Tools', items: all.filter(e => e.section === 'Built-In Tools') }
+  function groupExtensionsByCategory(items: AcpExtensionItem[]) {
+    const sections: { header: string; items: AcpExtensionItem[] }[] = [
+      { header: 'MCP Servers', items: items.filter(e => e.category === 'mcp') },
+      { header: 'Built-In Tools', items: items.filter(e => e.category === 'builtin') },
+      { header: 'Platform Extensions', items: items.filter(e => e.category === 'platform') }
     ];
     return sections.filter(s => s.items.length > 0);
-  });
+  }
+
+  let groupedExtensions = $derived(() => groupExtensionsByCategory(filteredExtensions()));
+  let groupedSidebarExtensions = $derived(() => groupExtensionsByCategory(extensions));
 
   function saveFavorites(favs: string[]) {
     favoriteModelIds = favs;
@@ -715,15 +809,19 @@
     }
   }
 
+  let availableModels = $derived(activeSession?.availableModels ?? []);
   let selectedModel = $derived(
-    activeSession?.availableModels.find(m => m.id === activeSession.selectedModelId) ?? activeSession?.availableModels[0]
+    availableModels.find(m => m.id === activeSession?.selectedModelId) ?? availableModels[0]
   );
+  let isWorking = $derived(activeSession?.status === 'working' || activeSession?.status === 'waiting_for_input');
   let isThinkingSupported = $derived(!!activeSession?.thoughtLevelConfig);
   let thoughtLevels = $derived(activeSession?.thoughtLevelConfig?.levels ?? []);
   let thinkingEffort = $derived(activeSession?.thoughtLevelConfig?.currentValue ?? 'off');
   let thinkingIdx = $derived(thoughtLevels.findIndex(l => l.value === thinkingEffort));
 
-  let modeConfig = $derived(activeSession?.modeConfig);
+  let modeConfig = $derived(
+    activeSession?.modeConfig ?? (activeSession ? store.getDefaultModeConfig(activeSession.agentId) : null)
+  );
   let currentMode = $derived(modeConfig?.modes.find(m => m.id === modeConfig.currentModeId) ?? modeConfig?.modes[0]);
 
   function setThinkingLevel(value: string) {
@@ -734,8 +832,8 @@
   let filteredModels = $derived(() => {
     if (!activeSession) return [];
     const query = searchQuery.trim().toLowerCase();
-    if (!query) return activeSession.availableModels;
-    return activeSession.availableModels.filter(
+    if (!query) return availableModels;
+    return availableModels.filter(
       m => m.name.toLowerCase().includes(query) || m.provider.toLowerCase().includes(query)
     );
   });
@@ -781,6 +879,7 @@
   }
 
   let currentActiveSessionId = $state<string | null>(null);
+  let messagesScrollRef = $state<HTMLDivElement | null>(null);
 
   $effect(() => {
     const sid = activeSession?.id ?? null;
@@ -788,7 +887,14 @@
       currentActiveSessionId = sid;
       promptText = '';
       if (editorRef) editorRef.innerHTML = '';
+      isModelMenuOpen = false;
+      isModeMenuOpen = false;
+      isToolsMenuOpen = false;
+      isAttachMenuOpen = false;
       requestAnimationFrame(() => {
+        if (messagesScrollRef) {
+          messagesScrollRef.scrollTop = messagesScrollRef.scrollHeight;
+        }
         focusPromptWindowAtStart();
       });
     }
@@ -801,21 +907,33 @@
     }
   });
 
+  $effect(() => {
+    const count = activeSession?.pendingPermissions?.length ?? 0;
+    if (count > 0) {
+      requestAnimationFrame(() => {
+        if (messagesScrollRef) {
+          messagesScrollRef.scrollTop = messagesScrollRef.scrollHeight;
+        }
+      });
+    }
+  });
+
+  function handleStop() {
+    if (!activeSession) return;
+    store.stopSession(activeSession.id);
+  }
+
   function handleSubmit() {
-    const text = getEditableText(editorRef).trim();
-    if ((!text && attachedFiles.length === 0) || !activeSession) return;
+    if (isWorking) return;
+    const messageText = getEditableText(editorRef).trim();
+    if (!messageText || !activeSession) return;
     if (isRecording) {
       stopVoiceRecording();
     }
-    let messageText = text;
-    if (attachedFiles.length > 0) {
-      const fileListStr = attachedFiles.map(f => f.isFolder ? `[Attached Folder: ${f.name}](${f.path})` : `[Attached File: ${f.name}](${f.path})`).join('\n');
-      messageText = messageText ? `${messageText}\n\n${fileListStr}` : fileListStr;
-    }
     store.sendMessage(activeSession.id, messageText);
     promptText = '';
+    savedEditorRange = null;
     if (editorRef) editorRef.innerHTML = '';
-    attachedFiles = [];
   }
 
   function scrollSelectedIntoView() {
@@ -892,6 +1010,14 @@
     keybindingStore.registerCommand('voice:toggle-recording', () => toggleVoiceRecording());
     keybindingStore.registerCommand('sidebar:toggle-settings', () => { isSettingsPanelOpen = !isSettingsPanelOpen; });
     keybindingStore.registerCommand('popover:close-all', () => {
+      const hadOpen =
+        isModelMenuOpen ||
+        isModeMenuOpen ||
+        isToolsMenuOpen ||
+        isAttachMenuOpen ||
+        isSettingsPanelOpen ||
+        isSlashMenuOpen ||
+        isAtMenuOpen;
       isModelMenuOpen = false;
       isModeMenuOpen = false;
       isToolsMenuOpen = false;
@@ -900,6 +1026,9 @@
       isSlashMenuOpen = false;
       isAtMenuOpen = false;
       (document.activeElement as HTMLElement)?.blur();
+      if (!hadOpen && isWorking) {
+        handleStop();
+      }
     });
     keybindingStore.registerCommand('chat:send-prompt', () => handleSubmit());
     keybindingStore.registerCommand('sidebar:open-settings', () => {
@@ -970,22 +1099,56 @@
     node.focus();
   }
 
+  function formatModeLabel(raw?: string): string {
+    if (!raw) return 'Mode';
+    return raw
+      .replace(/[_-]+/g, ' ')
+      .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  }
+
   function getModeIcon(modeId?: string) {
     if (!modeId) return Brain;
     const lower = modeId.toLowerCase();
-    if (lower.includes('plan') || lower.includes('think') || lower.includes('reason')) return Brain;
-    if (lower.includes('ask') || lower.includes('chat')) return MessageSquare;
-    if (lower.includes('auto') || lower.includes('agent')) return Zap;
+    if (lower.includes('smart')) return Sparkles;
     if (lower.includes('approve') || lower.includes('guard') || lower.includes('secure')) return ShieldCheck;
+    if (lower.includes('auto') || lower.includes('agent')) return Zap;
+    if (lower.includes('ask') || lower.includes('chat')) return MessageSquare;
+    if (lower.includes('plan') || lower.includes('think') || lower.includes('reason')) return Brain;
     if (lower.includes('research') || lower.includes('explore')) return Compass;
     if (lower.includes('code') || lower.includes('dev')) return Code;
     return Brain;
+  }
+
+  type RenderedPart =
+    | { type: 'thought'; text: string }
+    | { type: 'text'; text: string }
+    | { type: 'tool_calls'; items: ToolCall[] };
+
+  function groupMessageParts(msg: ChatMessage): RenderedPart[] {
+    if (!msg.parts || msg.parts.length === 0) return [];
+    const byId = new Map((msg.toolCalls ?? []).map(tc => [tc.id, tc]));
+    const groups: RenderedPart[] = [];
+    for (const part of msg.parts) {
+      if (part.type === 'tool_call') {
+        const tc = byId.get(part.toolCallId);
+        if (!tc) continue;
+        const last = groups[groups.length - 1];
+        if (last && last.type === 'tool_calls') {
+          last.items.push(tc);
+        } else {
+          groups.push({ type: 'tool_calls', items: [tc] });
+        }
+      } else {
+        groups.push(part);
+      }
+    }
+    return groups;
   }
 </script>
 
 <svelte:window onkeydown={handleGlobalKeyDown} onkeyup={handleGlobalKeyUp} onblur={() => keybindingStore.setCtrlPressed(false)} onclick={handleBackdropClick} />
 
-<div class="flex-1 flex h-screen bg-background text-foreground overflow-hidden">
+<div class="flex-1 flex h-full min-h-0 bg-background text-foreground overflow-hidden">
   <div class="flex-1 flex flex-col h-full min-w-0 relative">
     {#if activeSession}
     <!-- Header with centered Model picker (LibreChat Style) -->
@@ -994,20 +1157,23 @@
         <h2 class="text-sm font-bold text-foreground truncate max-w-[200px] sm:max-w-xs">{activeSession.title}</h2>
         <div class="flex items-center gap-1.5 mt-0.5">
           <span class="text-[10px] text-muted-foreground bg-muted px-1.5 py-0.5 rounded font-mono border border-border/30">{activeSession.agentName}</span>
+          {#if currentMode}
+            <Badge variant="outline" class="text-[10px] font-mono py-0 px-1.5 h-4">{formatModeLabel(currentMode.name)}</Badge>
+          {/if}
         </div>
       </div>
 
       <div class="flex items-center gap-3">
         <span class="text-[10px] text-muted-foreground bg-muted px-2 py-1 rounded border border-border/30 font-medium">
-          {activeSession.status}
+          {activeSession.status === 'waiting_for_input' ? 'waiting for approval' : activeSession.status}
         </span>
       </div>
     </header>
 
     {#if activeSession.messages.length > 0}
       <!-- Chat Messages Feed -->
-      <div class="flex-1 overflow-y-auto px-4 py-6 md:px-8 space-y-6 scrollbar-thin">
-        <div class="max-w-[768px] mx-auto space-y-6">
+      <div bind:this={messagesScrollRef} class="flex-1 min-h-0 overflow-y-auto px-4 py-6 md:px-8 scrollbar-thin">
+        <div class="max-w-[768px] mx-auto flex flex-col gap-6">
           {#each activeSession.messages as msg (msg.id)}
             {@const usedCtx = msg.contextTokens ?? 6144}
             {@const maxCtx = msg.maxContextTokens ?? selectedModel?.contextWindow ?? 128000}
@@ -1018,37 +1184,61 @@
               {#if msg.role === 'user'}
                 <!-- User message: rounded card bubble -->
                 <div class="flex justify-end">
-                  <div class="bg-muted rounded-2xl px-4 py-2.5 text-sm text-foreground max-w-[85%] whitespace-pre-wrap">
-                    {msg.content}
+                  <div class="bg-muted rounded-2xl px-4 py-2.5 max-w-[85%]">
+                    <UserMessageContent content={msg.content} />
                   </div>
                 </div>
               {:else if msg.isError || msg.errorDetails || msg.content?.startsWith('⚠️')}
                 <ErrorCard message={msg} />
               {:else}
-                <!-- Assistant message: clean markdown structure with details for thoughts -->
-                <div class="flex flex-col gap-3">
-                  {#if msg.thoughts}
-                    <details class="bg-muted/40 rounded-xl p-3 text-xs text-muted-foreground group">
-                      <summary class="font-semibold text-foreground/80 cursor-pointer list-none flex items-center justify-between">
-                        <span>Thought Process</span>
-                        <ChevronDown class="size-3.5 text-gray-500 transition-transform group-open:rotate-180" />
-                      </summary>
-                      <p class="mt-2 leading-relaxed whitespace-pre-wrap pt-2">{msg.thoughts}</p>
-                    </details>
-                  {/if}
+                <!-- Assistant message: chronological parts with compact tool calls and formatted markdown -->
+                <div class="flex flex-col gap-2.5">
+                  {#if msg.parts && msg.parts.length > 0}
+                    {#each groupMessageParts(msg) as part}
+                      {#if part.type === 'thought'}
+                        <details class="rounded-lg border border-border/60 bg-muted/25 px-2.5 py-1.5 text-xs text-muted-foreground group">
+                          <summary class="font-medium text-foreground/80 cursor-pointer list-none flex items-center justify-between">
+                            <span>Thought Process</span>
+                            <ChevronDown class="size-3.5 text-muted-foreground/60 transition-transform group-open:rotate-180" />
+                          </summary>
+                          <div class="mt-2 pt-2 border-t border-border/40">
+                            <MarkdownContent content={part.text} class="hirn-markdown-muted" />
+                          </div>
+                        </details>
+                      {:else if part.type === 'tool_calls'}
+                        <div class="flex flex-col gap-1">
+                          {#each part.items as tool (tool.id)}
+                            <ToolExecutionCard toolCall={tool} />
+                          {/each}
+                        </div>
+                      {:else}
+                        <MarkdownContent content={part.text} />
+                      {/if}
+                    {/each}
+                  {:else}
+                    {#if msg.thoughts}
+                      <details class="rounded-lg border border-border/60 bg-muted/25 px-2.5 py-1.5 text-xs text-muted-foreground group">
+                        <summary class="font-medium text-foreground/80 cursor-pointer list-none flex items-center justify-between">
+                          <span>Thought Process</span>
+                          <ChevronDown class="size-3.5 text-muted-foreground/60 transition-transform group-open:rotate-180" />
+                        </summary>
+                        <div class="mt-2 pt-2 border-t border-border/40">
+                          <MarkdownContent content={msg.thoughts} class="hirn-markdown-muted" />
+                        </div>
+                      </details>
+                    {/if}
 
-                  {#if msg.toolCalls}
-                    <div class="space-y-2">
-                      {#each msg.toolCalls as tool}
-                        <ToolExecutionCard toolCall={tool} />
-                      {/each}
-                    </div>
-                  {/if}
+                    {#if msg.toolCalls}
+                      <div class="flex flex-col gap-1">
+                        {#each msg.toolCalls as tool (tool.id)}
+                          <ToolExecutionCard toolCall={tool} />
+                        {/each}
+                      </div>
+                    {/if}
 
-                  {#if msg.content}
-                    <div class="text-sm text-foreground/90 leading-relaxed whitespace-pre-wrap select-text">
-                      {msg.content}
-                    </div>
+                    {#if msg.content}
+                      <MarkdownContent content={msg.content} />
+                    {/if}
                   {/if}
 
                   <!-- Response actions -->
@@ -1143,6 +1333,17 @@
               {/if}
             </div>
           {/each}
+
+          {#if activeSession.pendingPermissions && activeSession.pendingPermissions.length > 0}
+            <div class="flex flex-col gap-2">
+              {#each activeSession.pendingPermissions as req (req.requestId)}
+                <PermissionRequestCard
+                  request={req}
+                  onRespond={(reqId, optId) => store.resolvePermission(activeSession.id, reqId, optId)}
+                />
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
 
@@ -1317,7 +1518,7 @@
                 class="w-full flex items-center justify-between p-2.5 rounded-xl text-xs text-left transition-all cursor-pointer border {m.id === modeConfig.currentModeId ? 'bg-primary/10 border-primary text-foreground font-medium shadow-xs' : 'bg-muted/30 border-transparent hover:bg-muted/70 text-foreground/80'}"
               >
                 <div class="flex flex-col min-w-0">
-                  <span class="font-medium capitalize">{m.name}</span>
+                  <span class="font-medium">{formatModeLabel(m.name)}</span>
                   {#if m.description}
                     <span class="text-[10px] text-muted-foreground/70 truncate">{m.description}</span>
                   {/if}
@@ -1368,79 +1569,217 @@
 
         <!-- 5. Tools & Extensions Section -->
         <div id="tools-permissions-section" class="space-y-4 pt-4 border-t border-border">
-          <div class="flex items-center gap-2">
-            <Wrench class="size-3.5 text-primary" />
-            <span class="text-xs font-semibold text-muted-foreground uppercase tracking-wider font-mono">Tools & Permissions</span>
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <Wrench class="size-3.5 text-primary" />
+              <span class="text-xs font-semibold text-muted-foreground uppercase tracking-wider font-mono">Tools & Permissions</span>
+            </div>
+            <button
+              type="button"
+              onclick={() => activeSession && store.refreshSessionTools(activeSession.id, true)}
+              disabled={toolsState?.loading}
+              class="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Refresh ACP tools"
+            >
+              <RefreshCw class="size-3.5 {toolsState?.loading ? 'animate-spin' : ''}" />
+            </button>
           </div>
-          <div class="space-y-4">
-            {#each groupedExtensions() as group}
-              <div class="space-y-2">
-                <div class="text-[10px] font-bold text-muted-foreground/70 uppercase tracking-wider px-1 font-mono">
-                  {group.header}
-                </div>
+
+          {#if toolsState?.lastError}
+            <div class="flex items-start gap-2 p-2.5 rounded-xl bg-destructive/10 border border-destructive/30 text-[11px] text-destructive">
+              <AlertCircle class="size-3.5 shrink-0 mt-0.5" />
+              <span class="break-words">{toolsState.lastError}</span>
+            </div>
+          {/if}
+
+          {#if toolsState?.discovered && !toolsState?.supportsDynamicExtensions}
+            <div class="text-[11px] text-muted-foreground bg-muted/40 border border-border/60 rounded-xl px-3 py-2">
+              Dynamic tool controls are not exposed by this ACP agent.
+            </div>
+          {/if}
+
+          {#if toolsState?.loading && extensions.length === 0}
+            <div class="flex items-center gap-2 py-4 justify-center text-xs text-muted-foreground">
+              <Loader2 class="size-4 animate-spin" />
+              <span>Loading ACP tools...</span>
+            </div>
+          {:else if toolsState?.discovered && extensions.length === 0}
+            <div class="text-xs text-muted-foreground text-center py-4">
+              No tools exposed by this ACP agent.
+            </div>
+          {:else if !toolsState?.discovered && !toolsState?.loading && extensions.length === 0}
+            <div class="text-xs text-muted-foreground text-center py-4">
+              Connect or refresh to load ACP tools.
+            </div>
+          {:else}
+            <div class="space-y-4">
+              {#each groupedSidebarExtensions() as group}
                 <div class="space-y-2">
-                  {#each group.items as ext (ext.id)}
-                    <div class="p-3 rounded-xl bg-card border border-border/80 shadow-2xs space-y-2.5">
-                      <div class="flex items-center justify-between gap-3">
-                        <div class="flex items-center gap-2.5 min-w-0">
-                          <span class="text-base shrink-0">{ext.icon}</span>
-                          <span class="text-xs font-semibold text-foreground truncate">{ext.name}</span>
-                        </div>
-
-                        <div class="w-28 shrink-0">
-                          <Select.Root
-                            type="single"
-                            value={ext.permission}
-                            onValueChange={(v) => setParentPermission(ext.id, v as ParentPermissionState)}
+                  <div class="text-[10px] font-bold text-muted-foreground/70 uppercase tracking-wider px-1 font-mono">
+                    {group.header}
+                  </div>
+                  <div class="space-y-2">
+                    {#each group.items as ext (ext.id)}
+                      {@const ExtIcon = getExtensionIcon(ext)}
+                      {@const canToggle = !!toolsState?.supportsDynamicExtensions && !!ext.rawConfig}
+                      {@const isToggling = !!togglingExtIds[ext.id]}
+                      {@const parentPerm = deriveParentPermission(ext)}
+                      {@const hasMultipleTools = ext.tools.length > 1}
+                      {@const isExpanded = !!expandedExtIds[ext.id] || (hasMultipleTools && parentPerm === 'per_tool')}
+                      <div
+                        id={getExtensionDomId(ext.id)}
+                        class="p-3 rounded-xl bg-card border shadow-2xs space-y-2.5 transition-all duration-300 {highlightedExtId === ext.id ? 'border-primary ring-2 ring-primary/30 bg-primary/5' : 'border-border/80'}"
+                      >
+                        <div class="flex items-start justify-between gap-3">
+                          <button
+                            type="button"
+                            onclick={() => { expandedExtIds[ext.id] = !expandedExtIds[ext.id]; }}
+                            class="flex items-start gap-2.5 min-w-0 flex-1 text-left cursor-pointer group/extheader"
+                            title={ext.description || ext.displayName}
                           >
-                            <Select.Trigger class="h-7 text-[11px] font-mono bg-muted/60 hover:bg-muted border-border/80 px-2.5 py-0 flex items-center justify-between w-full">
-                              <span class="capitalize">
-                                {ext.permission === 'per_tool' ? 'Per Tool' : ext.permission}
-                              </span>
-                            </Select.Trigger>
-                            <Select.Content class="bg-popover border-border text-popover-foreground z-50">
-                              {#if ext.tools && ext.tools.length > 0}
-                                <Select.Item value="per_tool" class="text-xs font-mono cursor-pointer">Per Tool</Select.Item>
+                            <div class="size-6 rounded-lg bg-muted/70 border border-border/60 flex items-center justify-center shrink-0 mt-0.5">
+                              <ExtIcon class="size-3.5 text-muted-foreground" />
+                            </div>
+                            <div class="flex flex-col min-w-0 flex-1">
+                              <span class="text-xs font-semibold text-foreground truncate group-hover/extheader:text-primary transition-colors">{ext.displayName}</span>
+                              {#if ext.description}
+                                <span
+                                  class="text-[10px] text-muted-foreground {isExpanded ? 'whitespace-normal break-words' : 'line-clamp-2'}"
+                                  title={ext.description}
+                                >
+                                  {ext.description}
+                                </span>
                               {/if}
-                              <Select.Item value="off" class="text-xs font-mono cursor-pointer">Off</Select.Item>
-                              <Select.Item value="ask" class="text-xs font-mono cursor-pointer">Ask</Select.Item>
-                              <Select.Item value="allow" class="text-xs font-mono cursor-pointer">Allow</Select.Item>
-                            </Select.Content>
-                          </Select.Root>
-                        </div>
-                      </div>
+                              {#if ext.loadError}
+                                <span class="text-[10px] text-destructive mt-0.5 break-words">{ext.loadError}</span>
+                              {/if}
+                            </div>
+                          </button>
 
-                      {#if ext.permission === 'per_tool' && ext.tools && ext.tools.length > 0}
-                        <div class="pt-2 border-t border-border/40 space-y-1.5 pl-1">
-                          {#each ext.tools as tool (tool.id)}
-                            <div class="flex items-center justify-between gap-2 py-1 px-2 hover:bg-muted/40 rounded-lg">
-                              <span class="text-[11px] text-muted-foreground font-mono truncate">{tool.name}</span>
-                              <div class="w-24 shrink-0">
+                          {#if canToggle}
+                            <button
+                              type="button"
+                              onclick={() => handleToggleExtension(ext)}
+                              disabled={isToggling}
+                              class="relative inline-flex h-5 w-9 shrink-0 mt-0.5 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed {ext.activeInSession ? 'bg-primary' : 'bg-muted'}"
+                              role="switch"
+                              aria-checked={ext.activeInSession}
+                              aria-busy={isToggling}
+                              title={ext.activeInSession ? 'Active in this session (click to disable)' : 'Inactive in this session (click to enable)'}
+                            >
+                              <span
+                                class="pointer-events-none inline-flex h-4 w-4 items-center justify-center transform rounded-full bg-background shadow-xs ring-0 transition duration-200 ease-in-out {ext.activeInSession ? 'translate-x-4' : 'translate-x-0'}"
+                              >
+                                {#if isToggling}
+                                  <Loader2 class="size-2.5 animate-spin text-muted-foreground" />
+                                {/if}
+                              </span>
+                            </button>
+                          {/if}
+                        </div>
+
+                        {#if ext.activeInSession && ext.tools.length > 0 && toolsState?.supportsDynamicExtensions}
+                          {#if hasMultipleTools}
+                            <div class="flex items-center justify-between gap-2 pt-2 border-t border-border/40">
+                              <button
+                                type="button"
+                                onclick={() => { expandedExtIds[ext.id] = !isExpanded; }}
+                                class="flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                              >
+                                <ChevronDown class="size-3.5 transition-transform {isExpanded ? 'rotate-0' : '-rotate-90'}" />
+                                <span>{ext.tools.length} tools</span>
+                              </button>
+
+                              <div class="w-28 shrink-0">
                                 <Select.Root
                                   type="single"
-                                  value={tool.permission}
-                                  onValueChange={(v) => setToolPermission(ext.id, tool.id, v as PermissionState)}
+                                  value={parentPerm}
+                                  onValueChange={(v) => handleParentPermissionChange(ext, v)}
                                 >
-                                  <Select.Trigger class="h-6 text-[10px] font-mono bg-background border-border/70 px-2 py-0 flex items-center justify-between w-full">
-                                    <span class="capitalize">{tool.permission}</span>
+                                  <Select.Trigger class="h-7 text-[11px] font-mono bg-muted/60 hover:bg-muted border-border/80 px-2.5 py-0 flex items-center justify-between w-full">
+                                    <span class="capitalize">
+                                      {parentPerm === 'per_tool' ? 'Per Tool' : parentPerm}
+                                    </span>
                                   </Select.Trigger>
                                   <Select.Content class="bg-popover border-border text-popover-foreground z-50">
-                                    <Select.Item value="off" class="text-[11px] font-mono cursor-pointer">Off</Select.Item>
-                                    <Select.Item value="ask" class="text-[11px] font-mono cursor-pointer">Ask</Select.Item>
-                                    <Select.Item value="allow" class="text-[11px] font-mono cursor-pointer">Allow</Select.Item>
+                                    <Select.Item value="per_tool" class="text-xs font-mono cursor-pointer">Per Tool</Select.Item>
+                                    <Select.Item value="off" class="text-xs font-mono cursor-pointer">Off</Select.Item>
+                                    <Select.Item value="ask" class="text-xs font-mono cursor-pointer">Ask</Select.Item>
+                                    <Select.Item value="allow" class="text-xs font-mono cursor-pointer">Allow</Select.Item>
                                   </Select.Content>
                                 </Select.Root>
                               </div>
                             </div>
-                          {/each}
-                        </div>
-                      {/if}
-                    </div>
-                  {/each}
+
+                            {#if isExpanded}
+                              <div class="pt-1 space-y-1.5 pl-1">
+                                {#each ext.tools as tool (tool.name)}
+                                  <div class="flex items-start justify-between gap-2 py-1 px-2 hover:bg-muted/40 rounded-lg">
+                                    <div class="flex flex-col min-w-0 flex-1">
+                                      <span
+                                        class="text-[11px] text-foreground/85 font-mono truncate"
+                                        title={tool.description || tool.name}
+                                      >
+                                        {tool.displayName}
+                                      </span>
+                                      {#if tool.description}
+                                        <span
+                                          class="text-[10px] text-muted-foreground/80 line-clamp-1"
+                                          title={tool.description}
+                                        >
+                                          {tool.description}
+                                        </span>
+                                      {/if}
+                                    </div>
+                                    <div class="w-24 shrink-0">
+                                      <Select.Root
+                                        type="single"
+                                        value={tool.permission}
+                                        onValueChange={(v) => handleSubToolPermissionChange(tool.name, v)}
+                                      >
+                                        <Select.Trigger class="h-6 text-[10px] font-mono bg-background border-border/70 px-2 py-0 flex items-center justify-between w-full">
+                                          <span class="capitalize">{tool.permission}</span>
+                                        </Select.Trigger>
+                                        <Select.Content class="bg-popover border-border text-popover-foreground z-50">
+                                          <Select.Item value="off" class="text-[11px] font-mono cursor-pointer">Off</Select.Item>
+                                          <Select.Item value="ask" class="text-[11px] font-mono cursor-pointer">Ask</Select.Item>
+                                          <Select.Item value="allow" class="text-[11px] font-mono cursor-pointer">Allow</Select.Item>
+                                        </Select.Content>
+                                      </Select.Root>
+                                    </div>
+                                  </div>
+                                {/each}
+                              </div>
+                            {/if}
+                          {:else}
+                            <div class="flex items-center justify-between gap-2 pt-2 border-t border-border/40">
+                              <span class="text-[11px] font-mono text-muted-foreground">Permission</span>
+                              <div class="w-28 shrink-0">
+                                <Select.Root
+                                  type="single"
+                                  value={parentPerm}
+                                  onValueChange={(v) => handleParentPermissionChange(ext, v)}
+                                >
+                                  <Select.Trigger class="h-7 text-[11px] font-mono bg-muted/60 hover:bg-muted border-border/80 px-2.5 py-0 flex items-center justify-between w-full">
+                                    <span class="capitalize">{parentPerm}</span>
+                                  </Select.Trigger>
+                                  <Select.Content class="bg-popover border-border text-popover-foreground z-50">
+                                    <Select.Item value="off" class="text-xs font-mono cursor-pointer">Off</Select.Item>
+                                    <Select.Item value="ask" class="text-xs font-mono cursor-pointer">Ask</Select.Item>
+                                    <Select.Item value="allow" class="text-xs font-mono cursor-pointer">Allow</Select.Item>
+                                  </Select.Content>
+                                </Select.Root>
+                              </div>
+                            </div>
+                          {/if}
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
                 </div>
-              </div>
-            {/each}
-          </div>
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
     </aside>
@@ -1448,7 +1787,7 @@
 </div>
 
 {#snippet promptWindow()}
-  <InputGroup.Root class="!opacity-100 bg-card border border-border focus-within:border-foreground/40 rounded-[24px] shadow-sm hover:shadow-md focus-within:shadow-xl transition-all duration-200 p-3.5 flex flex-col gap-3 relative group/prompt">
+  <InputGroup.Root class="@container/prompt !opacity-100 bg-card border border-border focus-within:border-foreground/40 rounded-[24px] shadow-sm hover:shadow-md focus-within:shadow-xl transition-all duration-200 p-3.5 flex flex-col gap-3 relative group/prompt">
     <!-- Autocomplete Popover for / Slash Commands (Grouped Sections, compact max-h-[190px]) -->
     {#if isSlashMenuOpen && flatSlashCommands().length > 0}
       <div class="absolute bottom-full left-3 mb-2 w-[320px] bg-popover border border-border text-popover-foreground rounded-2xl shadow-2xl z-50 overflow-hidden flex flex-col p-1.5 animate-in fade-in duration-100 max-h-[190px] overflow-y-auto">
@@ -1503,21 +1842,6 @@
       </div>
     {/if}
 
-    <!-- Attached Files Pills -->
-    {#if attachedFiles.length > 0}
-      <div class="flex flex-wrap gap-1.5 px-2">
-        {#each attachedFiles as file, idx (idx)}
-          <div class="flex items-center gap-1.5 bg-background border border-border rounded-xl px-2.5 py-1 text-xs text-foreground shadow-sm">
-            <span>{file.isFolder ? '📁' : '📎'}</span>
-            <span class="max-w-[150px] truncate font-medium">{file.name}</span>
-            <button onclick={() => removeFile(idx)} class="text-gray-500 hover:text-white transition-colors">
-              <X class="size-3.5" />
-            </button>
-          </div>
-        {/each}
-      </div>
-    {/if}
-
     <!-- Native contenteditable rich prompt editor -->
     <div class="relative w-full min-h-[36px]">
       {#if !promptText || !promptText.trim()}
@@ -1531,6 +1855,8 @@
         role="textbox"
         tabindex="0"
         oninput={handleEditorInput}
+        onkeyup={saveEditorSelection}
+        onmouseup={saveEditorSelection}
         onkeydown={handleKeyDown}
         class="w-full !bg-transparent border-none outline-none text-sm text-foreground py-1 px-3 min-h-[36px] max-h-[200px] overflow-y-auto leading-relaxed select-text font-sans focus:outline-none focus:ring-0 [&:focus]:outline-none"
         style="outline: none;"
@@ -1542,7 +1868,7 @@
       <!-- Left aligned controls: Model Selector -->
       <div class="flex items-center gap-2 flex-1 min-w-0">
         <!-- Model Selection & Quick Switcher Container -->
-        <div class="relative model-picker-container">
+        <div class="relative model-picker-container min-w-0">
           {#if keybindingStore.isCtrlPressed}
             <div class="absolute -top-7 left-1/2 -translate-x-1/2 z-50 pointer-events-none animate-in fade-in zoom-in-95 duration-100">
               <Kbd.Group>
@@ -1553,20 +1879,20 @@
           {/if}
           <button
             onclick={(e) => togglePopover('model', e)}
-            class="flex items-center gap-2 h-8 px-2.5 bg-card hover:bg-muted border border-border/80 rounded-xl text-xs text-foreground font-medium transition-all cursor-pointer shadow-2xs"
+            class="flex items-center gap-2 h-8 px-2.5 @max-[600px]/prompt:px-2 max-w-full bg-card hover:bg-muted border border-border/80 rounded-xl text-xs text-foreground font-medium transition-all cursor-pointer shadow-2xs"
             title="Select Model or Open Configuration (Ctrl+M)"
           >
             <span class="size-4 rounded-md bg-muted flex items-center justify-center text-[9px] font-mono border border-border/50 shrink-0 text-foreground font-bold">
               {#if selectedModel?.provider.includes('Google')}G{:else if selectedModel?.provider.includes('Anthropic')}A{:else if selectedModel?.provider.includes('Meta')}M{:else if selectedModel?.provider.includes('LMStudio')}LM{:else}L{/if}
             </span>
-            <span class="max-[600px]:hidden truncate max-w-[140px]">{selectedModel?.name || selectedModel?.id}</span>
-            <ChevronDown class="max-[600px]:hidden size-3.5 text-muted-foreground shrink-0" />
+            <span class="@max-[600px]/prompt:hidden truncate max-w-[140px]">{selectedModel?.name || selectedModel?.id}</span>
+            <ChevronDown class="@max-[600px]/prompt:hidden size-3.5 text-muted-foreground shrink-0" />
           </button>
 
           <!-- Quick Switcher Popover -->
           {#if isModelMenuOpen}
             <div
-              class="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-[300px] bg-popover border border-border text-popover-foreground rounded-xl shadow-2xl z-50 overflow-hidden flex flex-col p-0 animate-in fade-in duration-150"
+              class="absolute bottom-full left-1/2 -translate-x-1/2 @max-[600px]/prompt:left-0 @max-[600px]/prompt:translate-x-0 mb-2 w-[300px] bg-popover border border-border text-popover-foreground rounded-xl shadow-2xl z-50 overflow-hidden flex flex-col p-0 animate-in fade-in duration-150"
             >
               <!-- Search box -->
               <div class="p-2 border-b border-border flex items-center gap-2">
@@ -1656,16 +1982,18 @@
             {/if}
             <button
               onclick={(e) => togglePopover('mode', e)}
-              class="flex items-center justify-center size-8 bg-card hover:bg-muted border border-border/80 rounded-xl transition-all cursor-pointer shadow-2xs"
+              class="flex items-center gap-1.5 h-8 px-2.5 @max-[600px]/prompt:px-2 bg-card hover:bg-muted border border-border/80 rounded-xl text-xs text-foreground font-medium transition-all cursor-pointer shadow-2xs"
               title="Select Agent Mode & Thinking Budget (Ctrl+A)"
             >
-              <CurrentModeIcon class="size-4 text-primary shrink-0" />
+              <CurrentModeIcon class="size-3.5 text-primary shrink-0" />
+              <span class="@max-[600px]/prompt:hidden truncate max-w-[110px]">{formatModeLabel(currentMode?.name || modeConfig.currentModeId)}</span>
+              <ChevronDown class="@max-[600px]/prompt:hidden size-3 text-muted-foreground shrink-0" />
             </button>
 
             <!-- Mode & Thinking Level Popover -->
             {#if isModeMenuOpen}
               <div
-                class="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-[280px] bg-popover border border-border text-popover-foreground rounded-xl shadow-2xl z-50 overflow-hidden flex flex-col p-0 animate-in fade-in duration-150"
+                class="absolute bottom-full left-1/2 -translate-x-1/2 @max-[600px]/prompt:left-0 @max-[600px]/prompt:translate-x-0 mb-2 w-[280px] bg-popover border border-border text-popover-foreground rounded-xl shadow-2xl z-50 overflow-hidden flex flex-col p-0 animate-in fade-in duration-150"
               >
                 <div class="p-3 flex flex-col gap-3">
                   <!-- Modes Header & Grid -->
@@ -1687,7 +2015,7 @@
                             <div class="flex items-start gap-2 min-w-0">
                               <ModeItemIcon class="size-3.5 text-muted-foreground shrink-0 mt-0.5" />
                               <div class="flex flex-col min-w-0">
-                                <span class="truncate capitalize font-medium">{m.name}</span>
+                                <span class="truncate font-medium">{formatModeLabel(m.name)}</span>
                                 {#if m.description}
                                   <span class="text-[10px] text-muted-foreground/70 truncate">{m.description}</span>
                                 {/if}
@@ -1806,15 +2134,15 @@
           {/if}
           <button
             onclick={(e) => togglePopover('tools', e)}
-            class="flex items-center gap-1.5 px-2.5 bg-card hover:bg-muted border border-border/80 rounded-xl text-xs font-mono text-foreground/80 transition-all cursor-pointer h-8 shadow-2xs"
+            class="flex items-center gap-1.5 px-2.5 @max-[600px]/prompt:px-2 bg-card hover:bg-muted border border-border/80 rounded-xl text-xs font-mono text-foreground/80 transition-all cursor-pointer h-8 shadow-2xs"
             title="Session Extensions & Tool Permissions (Ctrl+T)"
           >
             <Wrench class="size-3.5 text-gray-400" />
-            <span class="max-[600px]:hidden">{totalActiveToolsCount()}</span>
+            <span class="@max-[600px]/prompt:hidden">{totalActiveToolsCount()}</span>
           </button>
 
           {#if isToolsMenuOpen}
-            <div class="absolute bottom-full right-1/2 translate-x-1/2 mb-2 w-[320px] bg-popover border border-border text-popover-foreground rounded-xl shadow-2xl z-50 overflow-hidden flex flex-col animate-in fade-in duration-150">
+            <div class="absolute bottom-full right-1/2 translate-x-1/2 @max-[600px]/prompt:right-0 @max-[600px]/prompt:translate-x-0 mb-2 w-[320px] bg-popover border border-border text-popover-foreground rounded-xl shadow-2xl z-50 overflow-hidden flex flex-col animate-in fade-in duration-150">
               <div class="p-2 border-b border-border flex items-center gap-2">
                 <Search class="size-4 text-gray-500 shrink-0" />
                 <input
@@ -1824,41 +2152,100 @@
                   bind:value={toolsSearchQuery}
                   onclick={(e) => e.stopPropagation()}
                 />
+                <button
+                  type="button"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    if (activeSession) store.refreshSessionTools(activeSession.id, true);
+                  }}
+                  disabled={toolsState?.loading}
+                  class="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                  title="Refresh ACP tools"
+                >
+                  <RefreshCw class="size-3.5 {toolsState?.loading ? 'animate-spin' : ''}" />
+                </button>
               </div>
               <div class="max-h-[280px] overflow-y-auto p-1.5 flex flex-col gap-3">
-                {#each groupedExtensions() as group}
-                  <div class="flex flex-col gap-0.5">
-                    <div class="text-[9px] font-semibold text-muted-foreground uppercase tracking-wider px-2.5 py-1 font-mono">
-                      {group.header}
-                    </div>
-                    {#each group.items as ext (ext.id)}
-                      <div
-                        class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs hover:bg-accent hover:text-accent-foreground transition-all"
-                      >
-                        <div class="flex items-center gap-2 min-w-0">
-                          <span class="text-sm shrink-0">{ext.icon}</span>
-                          <span class="truncate text-foreground font-medium">{ext.name}</span>
-                        </div>
-                        <button
-                          type="button"
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            const nextState = ext.permission === 'off' ? 'allow' : 'off';
-                            setParentPermission(ext.id, nextState);
-                          }}
-                          class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none {ext.permission !== 'off' ? 'bg-primary' : 'bg-muted'}"
-                          role="switch"
-                          aria-checked={ext.permission !== 'off'}
-                          title={ext.permission !== 'off' ? 'Enabled (Click to turn off)' : 'Disabled (Click to turn on)'}
-                        >
-                          <span
-                            class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-background shadow-xs ring-0 transition duration-200 ease-in-out {ext.permission !== 'off' ? 'translate-x-4' : 'translate-x-0'}"
-                          ></span>
-                        </button>
-                      </div>
-                    {/each}
+                {#if toolsState?.lastError}
+                  <div class="flex items-start gap-2 mx-1 mt-1 p-2 rounded-lg bg-destructive/10 border border-destructive/30 text-[11px] text-destructive">
+                    <AlertCircle class="size-3.5 shrink-0 mt-0.5" />
+                    <span class="break-words">{toolsState.lastError}</span>
                   </div>
-                {/each}
+                {/if}
+
+                {#if toolsState?.loading && extensions.length === 0}
+                  <div class="flex items-center justify-center gap-2 py-6 text-xs text-muted-foreground">
+                    <Loader2 class="size-4 animate-spin" />
+                    <span>Loading ACP tools...</span>
+                  </div>
+                {:else if toolsState?.discovered && extensions.length === 0}
+                  <div class="text-xs text-muted-foreground text-center py-6 px-3">
+                    No tools exposed by this ACP agent.
+                  </div>
+                {:else if !toolsState?.discovered && !toolsState?.loading && extensions.length === 0}
+                  <div class="text-xs text-muted-foreground text-center py-6 px-3">
+                    Connect or refresh to load ACP tools.
+                  </div>
+                {:else}
+                  {#each groupedExtensions() as group}
+                    <div class="flex flex-col gap-0.5">
+                      <div class="text-[9px] font-semibold text-muted-foreground uppercase tracking-wider px-2.5 py-1 font-mono">
+                        {group.header}
+                      </div>
+                      {#each group.items as ext (ext.id)}
+                        {@const ExtIcon = getExtensionIcon(ext)}
+                        {@const canToggle = !!toolsState?.supportsDynamicExtensions && !!ext.rawConfig}
+                        {@const isToggling = !!togglingExtIds[ext.id]}
+                        <div
+                          class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs hover:bg-accent hover:text-accent-foreground transition-all"
+                        >
+                          <button
+                            type="button"
+                            onclick={(e) => openToolsSettings(e, ext)}
+                            class="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                            title={ext.description ? `${ext.description} — Click to inspect` : 'Click to inspect in settings'}
+                          >
+                            <div class="size-5 rounded-md bg-muted/70 border border-border/60 flex items-center justify-center shrink-0">
+                              <ExtIcon class="size-3 text-muted-foreground" />
+                            </div>
+                            <div class="flex flex-col min-w-0 flex-1">
+                              <span class="truncate text-foreground font-medium">{ext.displayName}</span>
+                              {#if ext.activeInSession && ext.tools.length > 1}
+                                <span class="text-[10px] text-muted-foreground font-mono">{ext.tools.length} tools</span>
+                              {:else if ext.description}
+                                <span class="text-[10px] text-muted-foreground truncate" title={ext.description}>{ext.description}</span>
+                              {/if}
+                              {#if ext.loadError}
+                                <span class="text-[10px] text-destructive truncate" title={ext.loadError}>{ext.loadError}</span>
+                              {/if}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              handleToggleExtension(ext);
+                            }}
+                            disabled={!canToggle || isToggling}
+                            class="relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none {canToggle ? 'cursor-pointer' : 'cursor-not-allowed opacity-40'} {isToggling ? 'opacity-60 cursor-not-allowed' : ''} {ext.activeInSession ? 'bg-primary' : 'bg-muted'}"
+                            role="switch"
+                            aria-checked={ext.activeInSession}
+                            aria-busy={isToggling}
+                            title={!canToggle ? 'Not toggleable for this ACP agent' : ext.activeInSession ? 'Active in this session (click to disable)' : 'Inactive in this session (click to enable)'}
+                          >
+                            <span
+                              class="pointer-events-none inline-flex h-4 w-4 items-center justify-center transform rounded-full bg-background shadow-xs ring-0 transition duration-200 ease-in-out {ext.activeInSession ? 'translate-x-4' : 'translate-x-0'}"
+                            >
+                              {#if isToggling}
+                                <Loader2 class="size-2.5 animate-spin text-muted-foreground" />
+                              {/if}
+                            </span>
+                          </button>
+                        </div>
+                      {/each}
+                    </div>
+                  {/each}
+                {/if}
               </div>
 
               <!-- Bottom More Options Button -->
@@ -1901,7 +2288,7 @@
           </InputGroup.Button>
 
           {#if isAttachMenuOpen}
-            <div class="absolute bottom-full right-1/2 translate-x-1/2 mb-2 w-[160px] bg-popover border border-border rounded-xl shadow-2xl z-50 p-1 flex flex-col gap-0.5 animate-in fade-in duration-100">
+            <div class="absolute bottom-full right-1/2 translate-x-1/2 @max-[600px]/prompt:right-0 @max-[600px]/prompt:translate-x-0 mb-2 w-[160px] bg-popover border border-border rounded-xl shadow-2xl z-50 p-1 flex flex-col gap-0.5 animate-in fade-in duration-100">
               <button onclick={handleAttachFiles} class="flex items-center justify-between w-full px-3 py-2 text-xs rounded-lg hover:bg-accent hover:text-accent-foreground text-foreground text-left transition-all">
                 <div class="flex items-center gap-2.5">
                   <File class="size-3.5 text-muted-foreground" />
@@ -1926,23 +2313,35 @@
 
         <Separator orientation="vertical" class="!h-4 bg-border" />
 
-        <!-- Send button -->
+        <!-- Send / Stop button -->
         <div class="relative">
           {#if keybindingStore.isCtrlPressed}
             <div class="absolute -top-7 right-1/2 translate-x-1/2 z-50 pointer-events-none animate-in fade-in zoom-in-95 duration-100">
-              <Kbd.Root>Enter</Kbd.Root>
+              <Kbd.Root>{isWorking ? 'Esc' : 'Enter'}</Kbd.Root>
             </div>
           {/if}
-          <InputGroup.Button
-            variant="default"
-            class="rounded-xl size-8.5 h-8.5 flex items-center justify-center p-0 bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm disabled:opacity-30 disabled:cursor-not-allowed transition-all shrink-0 ml-0.5"
-            disabled={!promptText.trim() && attachedFiles.length === 0}
-            onclick={handleSubmit}
-            title="Send Message (Enter)"
-          >
-            <CornerDownLeft class="size-4.5 stroke-[2.2]" />
-            <span class="sr-only">Send</span>
-          </InputGroup.Button>
+          {#if isWorking}
+            <InputGroup.Button
+              variant="default"
+              class="rounded-xl size-8.5 h-8.5 flex items-center justify-center p-0 bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm transition-all shrink-0 ml-0.5 cursor-pointer"
+              onclick={handleStop}
+              title="Stop Agent (Esc)"
+            >
+              <Square class="size-3.5 fill-current" />
+              <span class="sr-only">Stop</span>
+            </InputGroup.Button>
+          {:else}
+            <InputGroup.Button
+              variant="default"
+              class="rounded-xl size-8.5 h-8.5 flex items-center justify-center p-0 bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm disabled:opacity-30 disabled:cursor-not-allowed transition-all shrink-0 ml-0.5"
+              disabled={!promptText.trim()}
+              onclick={handleSubmit}
+              title="Send Message (Enter)"
+            >
+              <CornerDownLeft class="size-4.5 stroke-[2.2]" />
+              <span class="sr-only">Send</span>
+            </InputGroup.Button>
+          {/if}
         </div>
       </div>
     </InputGroup.Addon>

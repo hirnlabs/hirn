@@ -20,44 +20,86 @@ export async function createTauriIpcStream(
   const { invoke } = await import('@tauri-apps/api/core');
   const { listen } = await import('@tauri-apps/api/event');
 
-  const pid = await invoke<number>('spawn_acp_agent', { command, args });
+  let targetPid: number | null = null;
+  let streamController: ReadableStreamDefaultController<acp.AnyMessage> | null = null;
+  const pendingStdout: [number, string][] = [];
+  const pendingStderr: [number, string][] = [];
+  const pendingEnqueues: acp.AnyMessage[] = [];
+
+  const handleStdout = (msgPid: number, line: string) => {
+    if (msgPid !== targetPid || !line.trim()) return;
+    try {
+      const parsed = JSON.parse(line);
+      if (streamController) {
+        streamController.enqueue(parsed);
+      } else {
+        pendingEnqueues.push(parsed);
+      }
+    } catch {
+      console.warn(`[TauriIpcStream PID ${targetPid}] Line parse warning:`, line);
+    }
+  };
+
+  const handleStderr = (msgPid: number, line: string) => {
+    if (msgPid !== targetPid || !line.trim()) return;
+    console.warn(`[TauriIpcStream STDERR ${targetPid}]`, line);
+    if (options?.onError) {
+      options.onError({
+        source: 'stdio',
+        message: line.trim(),
+        command: commandOrUrl,
+        pid: targetPid
+      });
+    }
+  };
+
+  const stdoutUnlisten = await listen<[number, string]>('acp-stdout', (event) => {
+    const [msgPid, line] = event.payload;
+    if (targetPid === null) {
+      pendingStdout.push([msgPid, line]);
+      return;
+    }
+    handleStdout(msgPid, line);
+  });
+
+  const stderrUnlisten = await listen<[number, string]>('acp-stderr', (event) => {
+    const [msgPid, line] = event.payload;
+    if (targetPid === null) {
+      pendingStderr.push([msgPid, line]);
+      return;
+    }
+    handleStderr(msgPid, line);
+  });
+
+  let pid: number;
+  try {
+    pid = await invoke<number>('spawn_acp_agent', { command, args });
+  } catch (err) {
+    stdoutUnlisten();
+    stderrUnlisten();
+    throw err;
+  }
+
+  targetPid = pid;
   console.log(`[TauriIpcStream] Spawned ACP process PID ${pid} (${commandOrUrl})`);
 
-  let stdoutUnlisten: (() => void) | undefined;
-  let stderrUnlisten: (() => void) | undefined;
+  for (const [msgPid, line] of pendingStdout.splice(0)) {
+    handleStdout(msgPid, line);
+  }
+  for (const [msgPid, line] of pendingStderr.splice(0)) {
+    handleStderr(msgPid, line);
+  }
 
   const readable = new ReadableStream<acp.AnyMessage>({
-    async start(controller) {
-      stdoutUnlisten = await listen<[number, string]>('acp-stdout', (event) => {
-        const [msgPid, line] = event.payload;
-        if (msgPid === pid && line.trim()) {
-          try {
-            const parsed = JSON.parse(line);
-            controller.enqueue(parsed);
-          } catch {
-            console.warn(`[TauriIpcStream PID ${pid}] Line parse warning:`, line);
-          }
-        }
-      });
-
-      stderrUnlisten = await listen<[number, string]>('acp-stderr', (event) => {
-        const [msgPid, line] = event.payload;
-        if (msgPid === pid && line.trim()) {
-          console.warn(`[TauriIpcStream STDERR ${pid}]`, line);
-          if (options?.onError) {
-            options.onError({
-              source: 'stdio',
-              message: line.trim(),
-              command: commandOrUrl,
-              pid
-            });
-          }
-        }
-      });
+    start(controller) {
+      streamController = controller;
+      for (const message of pendingEnqueues.splice(0)) {
+        controller.enqueue(message);
+      }
     },
     cancel() {
-      if (stdoutUnlisten) stdoutUnlisten();
-      if (stderrUnlisten) stderrUnlisten();
+      stdoutUnlisten();
+      stderrUnlisten();
     }
   });
 
@@ -85,8 +127,8 @@ export async function createTauriIpcStream(
     writable,
     pid,
     async disconnect() {
-      if (stdoutUnlisten) stdoutUnlisten();
-      if (stderrUnlisten) stderrUnlisten();
+      stdoutUnlisten();
+      stderrUnlisten();
     }
   };
 }

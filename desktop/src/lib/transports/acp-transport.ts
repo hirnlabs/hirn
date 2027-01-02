@@ -57,6 +57,14 @@ export function createMockAcpStream(): ExtendedAcpStream {
               result: { stopReason: 'end_turn' }
             });
           }, 200);
+        } else {
+          setTimeout(() => {
+            controller.enqueue({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32601, message: 'Method not found' }
+            });
+          }, 0);
         }
       }
     }

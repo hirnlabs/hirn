@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { cn } from '$lib/utils';
   import type { SessionStore } from '../stores/session.svelte';
   import * as Sidebar from '$lib/components/ui/sidebar';
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
@@ -200,30 +201,34 @@
 
   <!-- Sidebar Content with Session Groups -->
   <Sidebar.Content>
-    {#each groupedSessions as group}
+    {#each groupedSessions as group (group.label)}
       <Sidebar.Group>
         <Sidebar.GroupLabel class="text-[10px] font-medium text-sidebar-foreground/50 uppercase tracking-wider font-mono">
           {group.label}
         </Sidebar.GroupLabel>
         <Sidebar.GroupContent>
           <Sidebar.Menu>
-            {#each group.items as session}
-              <Sidebar.MenuItem>
+            {#each group.items as session (session.id)}
+              {@const isSelected = activeNav === 'sessions' && store.activeSession?.id === session.id}
+              <Sidebar.MenuItem class="relative">
+                {#if isSelected && sidebar.state === 'expanded'}
+                  <span class="pointer-events-none absolute left-0 top-1/2 -translate-y-1/2 h-4 w-0.5 rounded-full bg-sidebar-primary z-10"></span>
+                {/if}
                 <Sidebar.MenuButton
-                  isActive={activeNav === 'sessions' && store.activeSessionId === session.id}
+                  isActive={isSelected}
                   onclick={() => {
                     activeNav = 'sessions';
                     store.selectSession(session.id);
                   }}
                   tooltipContent={session.title}
-                  class="group/item flex items-center justify-between text-xs font-medium"
+                  class="group/item flex items-center justify-between text-xs"
                 >
                   <div class="flex items-center gap-2.5 min-w-0 flex-1">
                     <div class="relative shrink-0">
-                      <MessageSquare class="size-4 text-sidebar-foreground/70 group-hover/item:text-sidebar-foreground transition-colors" />
-                      <span class="absolute -top-0.5 -right-0.5 size-1.5 rounded-full border border-sidebar {session.status === 'working' ? 'bg-primary' : session.status === 'waiting_for_input' ? 'bg-chart-2' : session.status === 'error' ? 'bg-destructive' : 'bg-primary/70'}" title={session.status}></span>
+                      <MessageSquare class={cn('size-4 transition-colors', isSelected ? 'text-sidebar-accent-foreground' : 'text-sidebar-foreground/60 group-hover/item:text-sidebar-foreground')} />
+                      <span class={cn('absolute -top-0.5 -right-0.5 size-1.5 rounded-full border border-sidebar', session.status === 'working' ? 'bg-primary animate-pulse' : session.status === 'waiting_for_input' ? 'bg-chart-2' : session.status === 'error' ? 'bg-destructive' : 'bg-primary/70')} title={session.status}></span>
                     </div>
-                    <span class="truncate text-xs font-medium">{session.title}</span>
+                    <span class={cn('truncate text-xs', isSelected ? 'font-semibold text-sidebar-accent-foreground' : 'font-medium text-sidebar-foreground/80')}>{session.title}</span>
                   </div>
 
                   {#if sidebar.state === 'expanded'}
